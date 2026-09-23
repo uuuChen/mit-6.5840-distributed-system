@@ -82,7 +82,9 @@ func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
 }
 
 func (c *Coordinator) AssignMapTask(reply *RequestTaskReply) error {
-	for _, task := range c.MapTasks {
+	for i := range c.MapTasks {
+		task := &c.MapTasks[i]
+
 		if !task.CanAssign() {
 			continue
 		}
@@ -102,7 +104,9 @@ func (c *Coordinator) AssignMapTask(reply *RequestTaskReply) error {
 }
 
 func (c *Coordinator) AssignReduceTask(reply *RequestTaskReply) error {
-	for _, task := range c.ReduceTasks {
+	for i := range c.ReduceTasks {
+		task := &c.ReduceTasks[i]
+
 		if !task.CanAssign() {
 			continue
 		}
@@ -155,7 +159,8 @@ func (c *Coordinator) checkPhaseAndTaskStatusPeriodly() {
 		switch c.Phase {
 		case PhaseMap:
 			isAllCompleted := true
-			for _, task := range c.MapTasks {
+			for i := range c.MapTasks {
+				task := &c.MapTasks[i]
 				if task.ProcessingExpired() {
 					task.Status = TaskStatusWaiting
 					task.ProcessingDeadline = time.Time{}
@@ -169,7 +174,8 @@ func (c *Coordinator) checkPhaseAndTaskStatusPeriodly() {
 			}
 		case PhaseReduce:
 			isAllCompleted := true
-			for _, task := range c.ReduceTasks {
+			for i := range c.ReduceTasks {
+				task := &c.ReduceTasks[i]
 				if task.ProcessingExpired() {
 					task.Status = TaskStatusWaiting
 					task.ProcessingDeadline = time.Time{}
