@@ -21,3 +21,19 @@ type ExampleReply struct {
 
 // Add your RPC definitions here.
 
+type RequestTaskArgs struct{}
+
+type RequestTaskReply struct {
+	Type         TaskType
+	TaskID       int
+	FileNames    []string // for map
+	MapTaskCount int      // for reduce
+	ReduceN      int
+}
+
+type CompleteTaskArgs struct {
+	TaskID int
+}
+
+type CompleteTaskReply struct {
+}
