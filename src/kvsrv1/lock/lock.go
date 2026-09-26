@@ -16,9 +16,9 @@ type Lock struct {
 	// MakeLock().
 	ck kvtest.IKVClerk
 	// You may add code here
-	key string
-
+	key           string
 	Mu            sync.Mutex
+	uuid          string
 	lockedVersion rpc.Tversion
 }
 
@@ -29,9 +29,11 @@ type Lock struct {
 // lockname argument; locks with different names should be
 // independent.
 func MakeLock(ck kvtest.IKVClerk, lockname string) *Lock {
-	lk := &Lock{ck: ck}
-	// You may add code here
-	lk.key = fmt.Sprintf("lock/%v", lockname)
+	lk := &Lock{
+		ck:   ck,
+		key:  fmt.Sprintf("lock/%v", lockname),
+		uuid: kvtest.RandValue(8),
+	}
 	return lk
 }
 
@@ -41,11 +43,22 @@ func (lk *Lock) Acquire() {
 	defer lk.Mu.Unlock()
 
 	for {
-		value, version, getErr := lk.ck.Get(lk.key)
+		value, version, _ := lk.ck.Get(lk.key)
+		if value != "" {
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
 
-		if getErr == rpc.ErrNoKey || value == "" { // Can TryAcquire
-			putErr := lk.ck.Put(lk.key, "locked", version)
-			if putErr == rpc.OK { // Acquire successfully
+		// Can TryAcquire
+		putErr := lk.ck.Put(lk.key, lk.uuid, version)
+		switch putErr {
+		case rpc.OK: // Acquired
+			lk.lockedVersion = version + 1
+			return
+
+		case rpc.ErrMaybe:
+			value, _, _ := lk.ck.Get(lk.key)
+			if value == lk.uuid { // Acquired
 				lk.lockedVersion = version + 1
 				return
 			}
