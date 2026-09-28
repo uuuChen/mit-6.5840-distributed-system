@@ -9,6 +9,7 @@ package raft
 
 import (
 	//	"bytes"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -22,9 +23,9 @@ import (
 type Role string
 
 const (
-	RoleLeader    = "leader"
-	RoleCandidate = "candidate"
-	RoleFollower  = "follower"
+	RoleLeader    Role = "leader"
+	RoleCandidate Role = "candidate"
+	RoleFollower  Role = "follower"
 )
 
 type LogEntry struct {
@@ -45,7 +46,6 @@ type Raft struct {
 	currentTerm     int
 	votedFor        int
 	electionTimeout time.Time
-	lastHeartbeat   time.Time
 
 	logs []LogEntry
 
@@ -135,30 +135,35 @@ type RequestVoteReply struct {
 	VoteGranted bool
 }
 
+func (rf *Raft) Brief() string {
+	return fmt.Sprintf("[Term %v][%v]", rf.currentTerm, rf.me)
+}
+
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
-	// Your code here (3A, 3B).
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	granted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: true}
-	notGranted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: false}
+	DPrintf("%v request vote: %+v", rf.Brief(), *args)
 
-	if args.Term < rf.currentTerm {
-		*reply = notGranted
-		return
-	} else if args.Term > rf.currentTerm {
+	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	}
+	reply.Term = rf.currentTerm
+	reply.VoteGranted = false
 
-	// TODO: fix me: check log
-	if rf.votedFor == -1 || rf.votedFor == args.CandidateID {
-		rf.votedFor = args.CandidateID
-		*reply = granted
+	if args.Term < rf.currentTerm {
+		return
+	}
+	if rf.votedFor != -1 && rf.votedFor != args.CandidateID {
 		return
 	}
 
-	*reply = notGranted
+	DPrintf("%v vote: %v", rf.Brief(), args.CandidateID)
+
+	rf.votedFor = args.CandidateID
+	rf.resetElectionTimeout()
+	reply.VoteGranted = true
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -214,6 +219,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 		return
 	} else if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
+	} else {
+		rf.becomeFollower(args.Term)
 	}
 
 	rf.resetElectionTimeout()
@@ -222,6 +229,11 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 func (rf *Raft) sendAppendEntries(server int) { // TODO: fix me
 	rf.mu.Lock()
+	if rf.role != RoleLeader {
+		rf.mu.Unlock()
+		return
+	}
+
 	args := AppendEntriesArg{
 		Term:         rf.currentTerm,
 		LeaderID:     rf.me,
@@ -232,8 +244,7 @@ func (rf *Raft) sendAppendEntries(server int) { // TODO: fix me
 
 	reply := AppendEntriesReply{}
 
-	ok := rf._sendAppendEntries(server, &args, &reply)
-	if !ok {
+	if !rf._sendAppendEntries(server, &args, &reply) {
 		return
 	}
 
@@ -272,15 +283,17 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 
 // must be called with rf.mu held.
 func (rf *Raft) becomeFollower(term int) {
+	if term > rf.currentTerm {
+		rf.currentTerm = term
+		rf.votedFor = -1
+	}
 	rf.role = RoleFollower
-	rf.currentTerm = term
-	rf.votedFor = -1
 }
 
 // must be called with rf.mu held.
 func (rf *Raft) becomeLeader() {
 	rf.role = RoleLeader
-	rf.votedFor = -1
+	rf.votedFor = rf.me
 }
 
 // must be called with rf.mu held.
@@ -327,19 +340,23 @@ func (rf *Raft) maybeStartElection() {
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
 
-			if rf.role != RoleCandidate {
-				return
-			}
+			DPrintf("[%v] get vote reply: %+v", rf.Brief(), reply)
+
 			if reply.Term > rf.currentTerm {
 				rf.becomeFollower(reply.Term)
 				return
 			}
-			if !reply.VoteGranted {
+
+			if reply.Term < rf.currentTerm ||
+				rf.role != RoleCandidate ||
+				!reply.VoteGranted {
+				DPrintf("[%v] return: %+v", rf.Brief(), reply)
 				return
 			}
 
 			getVotes++
-			if getVotes >= (len(rf.peers)+1)/2 { // get majority votes
+			if getVotes >= len(rf.peers)/2+1 { // get majority votes
+				DPrintf("[%v] become leader with %v votes", rf.me, getVotes)
 				rf.becomeLeader()
 			}
 		}()
@@ -362,20 +379,13 @@ func (rf *Raft) ticker() {
 
 func (rf *Raft) heartbeatLoop() {
 	for true {
-		go rf.broadcastHeartbeat()
+		rf.broadcastHeartbeat()
 
 		time.Sleep(150 * time.Millisecond)
 	}
 }
 
 func (rf *Raft) broadcastHeartbeat() {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-
-	if rf.role != RoleLeader {
-		return
-	}
-
 	for serverID := range rf.peers {
 		if serverID == rf.me {
 			continue
@@ -412,9 +422,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 		persister: persister,
 		me:        me,
 
-		currentTerm:   0,
-		votedFor:      -1,
-		lastHeartbeat: time.Time{},
+		currentTerm: 0,
+		votedFor:    -1,
 
 		role: RoleFollower,
 		logs: []LogEntry{{Term: 0}}, // dummy entry
