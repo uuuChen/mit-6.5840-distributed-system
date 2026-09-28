@@ -147,6 +147,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	if args.Term < rf.currentTerm {
 		*reply = notGranted
 		return
+	} else if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
 	}
 
 	// TODO: fix me: check log
@@ -309,7 +311,7 @@ func (rf *Raft) maybeStartElection() {
 	}
 	rf.mu.Unlock()
 
-	getVotes := 0
+	getVotes := 1
 	for serverID := range rf.peers {
 		if serverID == rf.me {
 			continue
