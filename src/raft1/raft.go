@@ -138,11 +138,11 @@ type RequestVoteReply struct {
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (3A, 3B).
-	granted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: true}
-	notGranted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: false}
-
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+
+	granted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: true}
+	notGranted := RequestVoteReply{Term: rf.currentTerm, VoteGranted: false}
 
 	if args.Term < rf.currentTerm {
 		*reply = notGranted
