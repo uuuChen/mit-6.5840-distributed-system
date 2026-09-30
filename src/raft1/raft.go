@@ -294,6 +294,7 @@ func (rf *Raft) becomeFollower(term int) {
 func (rf *Raft) becomeLeader() {
 	rf.role = RoleLeader
 	rf.votedFor = rf.me
+	rf.broadcastHeartbeat()
 }
 
 // must be called with rf.mu held.
