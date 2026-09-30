@@ -7,9 +7,9 @@ package raft
 // In addition,  Make() creates a new raft peer that implements the
 // raft interface.
 
-
 import (
 	//	"bytes"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -17,9 +17,21 @@ import (
 	//	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
+type Role string
+
+const (
+	RoleLeader    Role = "leader"
+	RoleCandidate Role = "candidate"
+	RoleFollower  Role = "follower"
+)
+
+type LogEntry struct {
+	Term    int
+	Command interface{}
+}
 
 // A Go object implementing a single Raft peer.
 type Raft struct {
@@ -31,17 +43,24 @@ type Raft struct {
 	// Your data here (3A, 3B, 3C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
+	currentTerm     int
+	votedFor        int
+	electionTimeout time.Time
 
+	logs []LogEntry
+
+	role Role
 }
 
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
-
-	var term int
-	var isleader bool
 	// Your code here (3A).
-	return term, isleader
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	return rf.currentTerm, rf.role == RoleLeader
 }
 
 // save Raft's persistent state to stable storage,
@@ -61,7 +80,6 @@ func (rf *Raft) persist() {
 	// raftstate := w.Bytes()
 	// rf.persister.Save(raftstate, nil)
 }
-
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
@@ -90,7 +108,6 @@ func (rf *Raft) PersistBytes() int {
 	return rf.persister.RaftStateSize()
 }
 
-
 // the service says it has created a snapshot that has
 // all info up to and including index. this means the
 // service no longer needs the log through (and including)
@@ -100,22 +117,53 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 
 }
 
-
 // example RequestVote RPC arguments structure.
 // field names must start with capital letters!
 type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
+	Term         int
+	CandidateID  int
+	LastLogIndex int
+	LastLogTerm  int
 }
 
 // example RequestVote RPC reply structure.
 // field names must start with capital letters!
 type RequestVoteReply struct {
 	// Your data here (3A).
+	Term        int
+	VoteGranted bool
+}
+
+func (rf *Raft) Brief() string {
+	return fmt.Sprintf("[Term %v][%v]", rf.currentTerm, rf.me)
 }
 
 // example RequestVote RPC handler.
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
-	// Your code here (3A, 3B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	DPrintf("%v request vote: %+v", rf.Brief(), *args)
+
+	if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+	}
+	reply.Term = rf.currentTerm
+	reply.VoteGranted = false
+
+	if args.Term < rf.currentTerm {
+		return
+	}
+	if rf.votedFor != -1 && rf.votedFor != args.CandidateID {
+		return
+	}
+
+	DPrintf("%v vote: %v", rf.Brief(), args.CandidateID)
+
+	rf.votedFor = args.CandidateID
+	rf.resetElectionTimeout()
+	reply.VoteGranted = true
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -150,6 +198,67 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 	return ok
 }
 
+type AppendEntriesArg struct {
+	Term         int
+	LeaderID     int
+	PrevLogIndex int
+	PrevLogTerm  int
+}
+
+type AppendEntriesReply struct {
+	Term    int
+	Success bool
+}
+
+func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if args.Term < rf.currentTerm {
+		*reply = AppendEntriesReply{Term: rf.currentTerm, Success: false}
+		return
+	} else if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+	} else {
+		rf.becomeFollower(args.Term)
+	}
+
+	rf.resetElectionTimeout()
+	*reply = AppendEntriesReply{Term: rf.currentTerm, Success: true}
+}
+
+func (rf *Raft) sendAppendEntries(server int) { // TODO: fix me
+	rf.mu.Lock()
+	if rf.role != RoleLeader {
+		rf.mu.Unlock()
+		return
+	}
+
+	args := AppendEntriesArg{
+		Term:         rf.currentTerm,
+		LeaderID:     rf.me,
+		PrevLogIndex: 0, // TODO: fix me
+		PrevLogTerm:  0, // TODO: fix me
+	}
+	rf.mu.Unlock()
+
+	reply := AppendEntriesReply{}
+
+	if !rf._sendAppendEntries(server, &args, &reply) {
+		return
+	}
+
+	rf.mu.Lock()
+	if reply.Term > rf.currentTerm {
+		rf.becomeFollower(reply.Term)
+	}
+	rf.mu.Unlock()
+}
+
+func (rf *Raft) _sendAppendEntries(server int, args *AppendEntriesArg, reply *AppendEntriesReply) bool {
+	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	return ok
+}
 
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
@@ -169,8 +278,89 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 
 	// Your code here (3B).
 
-
 	return index, term, isLeader
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) becomeFollower(term int) {
+	if term > rf.currentTerm {
+		rf.currentTerm = term
+		rf.votedFor = -1
+	}
+	rf.role = RoleFollower
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) becomeLeader() {
+	rf.role = RoleLeader
+	rf.votedFor = rf.me
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) becomeCandidate(term int) {
+	rf.role = RoleCandidate
+	rf.currentTerm = term
+	rf.votedFor = rf.me
+}
+
+func (rf *Raft) maybeStartElection() {
+	rf.mu.Lock()
+	if rf.role == RoleLeader || !time.Now().After(rf.electionTimeout) {
+		rf.mu.Unlock()
+		return
+	}
+
+	newTerm := rf.currentTerm + 1
+	rf.becomeCandidate(newTerm)
+	rf.resetElectionTimeout()
+
+	lastLog, lastLogIndex := rf.getLastLog()
+
+	args := RequestVoteArgs{
+		Term:         rf.currentTerm,
+		CandidateID:  rf.me,
+		LastLogIndex: lastLogIndex,
+		LastLogTerm:  lastLog.Term,
+	}
+	rf.mu.Unlock()
+
+	getVotes := 1
+	for serverID := range rf.peers {
+		if serverID == rf.me {
+			continue
+		}
+
+		go func() {
+			reply := RequestVoteReply{}
+			ok := rf.sendRequestVote(serverID, &args, &reply)
+			if !ok {
+				return
+			}
+
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+
+			DPrintf("[%v] get vote reply: %+v", rf.Brief(), reply)
+
+			if reply.Term > rf.currentTerm {
+				rf.becomeFollower(reply.Term)
+				return
+			}
+
+			if reply.Term < rf.currentTerm ||
+				rf.role != RoleCandidate ||
+				!reply.VoteGranted {
+				DPrintf("[%v] return: %+v", rf.Brief(), reply)
+				return
+			}
+
+			getVotes++
+			if getVotes >= len(rf.peers)/2+1 { // get majority votes
+				DPrintf("[%v] become leader with %v votes", rf.me, getVotes)
+				rf.becomeLeader()
+			}
+		}()
+	}
 }
 
 func (rf *Raft) ticker() {
@@ -178,13 +368,42 @@ func (rf *Raft) ticker() {
 
 		// Your code here (3A)
 		// Check if a leader election should be started.
-
+		rf.maybeStartElection()
 
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
+}
+
+func (rf *Raft) heartbeatLoop() {
+	for true {
+		rf.broadcastHeartbeat()
+
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func (rf *Raft) broadcastHeartbeat() {
+	for serverID := range rf.peers {
+		if serverID == rf.me {
+			continue
+		}
+
+		go rf.sendAppendEntries(serverID)
+	}
+}
+
+func (rf *Raft) getLastLog() (LogEntry, int) {
+	index := len(rf.logs) - 1
+	return rf.logs[index], index
+}
+
+// 400 ~ 699 ms
+func (rf *Raft) resetElectionTimeout() {
+	timeout := time.Duration(400+rand.Intn(300)) * time.Millisecond
+	rf.electionTimeout = time.Now().Add(timeout)
 }
 
 // the service or tester wants to create a Raft server. the ports
@@ -198,10 +417,18 @@ func (rf *Raft) ticker() {
 // for any long-running work.
 func Make(peers []*labrpc.ClientEnd, me int,
 	persister *tester.Persister, applyCh chan raftapi.ApplyMsg) raftapi.Raft {
-	rf := &Raft{}
-	rf.peers = peers
-	rf.persister = persister
-	rf.me = me
+	rf := &Raft{
+		peers:     peers,
+		persister: persister,
+		me:        me,
+
+		currentTerm: 0,
+		votedFor:    -1,
+
+		role: RoleFollower,
+		logs: []LogEntry{{Term: 0}}, // dummy entry
+	}
+	rf.resetElectionTimeout()
 
 	// Your initialization code here (3A, 3B, 3C).
 
@@ -211,6 +438,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	// start ticker goroutine to start elections
 	go rf.ticker()
 
+	go rf.heartbeatLoop()
 
 	return rf
 }
