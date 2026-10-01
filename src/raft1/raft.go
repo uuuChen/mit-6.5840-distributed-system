@@ -42,14 +42,23 @@ type Raft struct {
 
 	// Your data here (3A, 3B, 3C).
 	// Look at the paper's Figure 2 for a description of what
-	// state a Raft server must maintain.
-	currentTerm     int
-	votedFor        int
+
+	// Persistent state on all servers
+	currentTerm int
+	votedFor    int
+	logs        []LogEntry
+
+	// volatile state on all servers
+	role            Role
+	commitIndex     int
+	lastApplied     int
 	electionTimeout time.Time
+	applyCh         chan raftapi.ApplyMsg
 
-	logs []LogEntry
-
-	role Role
+	// volatile state on leader
+	nextIndex     []int
+	matchIndex    []int
+	replicateSigs []chan bool
 }
 
 // return currentTerm and whether this server
@@ -136,7 +145,13 @@ type RequestVoteReply struct {
 }
 
 func (rf *Raft) Brief() string {
-	return fmt.Sprintf("[Term %v][%v]", rf.currentTerm, rf.me)
+	return fmt.Sprintf("[Term %v][Me %v][VoteFor %v][Role %v]", rf.currentTerm, rf.me, rf.votedFor, rf.role)
+}
+
+func (rf *Raft) dPrintf(format string, a ...interface{}) {
+	if Debug {
+		DPrintf(rf.Brief()+" "+format, a...)
+	}
 }
 
 // example RequestVote RPC handler.
@@ -144,7 +159,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	DPrintf("%v request vote: %+v", rf.Brief(), *args)
+	rf.dPrintf("request vote: %+v", *args)
 
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
@@ -159,7 +174,13 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 
-	DPrintf("%v vote: %v", rf.Brief(), args.CandidateID)
+	lastLog, lastLogIndex := rf.getLastLog()
+	if !(lastLog.Term < args.LastLogTerm ||
+		(lastLog.Term == args.LastLogTerm && lastLogIndex <= args.LastLogIndex)) {
+		return
+	}
+
+	rf.dPrintf("vote: %v", args.CandidateID)
 
 	rf.votedFor = args.CandidateID
 	rf.resetElectionTimeout()
@@ -203,6 +224,8 @@ type AppendEntriesArg struct {
 	LeaderID     int
 	PrevLogIndex int
 	PrevLogTerm  int
+	Entries      []LogEntry
+	LeaderCommit int
 }
 
 type AppendEntriesReply struct {
@@ -214,50 +237,229 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	rf.dPrintf("receive AppendEntries RPC: %+v", *args)
+
+	replyF := func(success bool) AppendEntriesReply {
+		return AppendEntriesReply{Term: rf.currentTerm, Success: success}
+	}
+
 	if args.Term < rf.currentTerm {
-		*reply = AppendEntriesReply{Term: rf.currentTerm, Success: false}
+		*reply = replyF(false)
 		return
-	} else if args.Term > rf.currentTerm {
-		rf.becomeFollower(args.Term)
-	} else {
-		rf.becomeFollower(args.Term)
 	}
 
+	rf.becomeFollower(args.Term)
 	rf.resetElectionTimeout()
-	*reply = AppendEntriesReply{Term: rf.currentTerm, Success: true}
+
+	// rf.currentTerm must equal to args.Term now
+
+	if args.PrevLogIndex >= len(rf.logs) ||
+		rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
+		*reply = replyF(false)
+		return
+	}
+
+	// sync logs
+	j := 0
+	for i := args.PrevLogIndex + 1; i < len(rf.logs); i++ {
+		if j >= len(args.Entries) {
+			*reply = replyF(true)
+			return
+		}
+
+		if rf.logs[i].Term != args.Entries[j].Term {
+			rf.truncateLogEntry(i)
+			break
+		}
+
+		j++
+	}
+	rf.appendLogEntry(args.Entries[j:])
+
+	// update commit index
+	rf.maybeUpdateCommitIndex(args.LeaderCommit)
+
+	*reply = replyF(true)
 }
 
-func (rf *Raft) sendAppendEntries(server int) { // TODO: fix me
-	rf.mu.Lock()
-	if rf.role != RoleLeader {
+// must be called with rf.mu held.
+func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int) {
+	if rf.commitIndex >= leaderCommitIndex {
+		return
+	}
+
+	lastIndex := len(rf.logs) - 1
+	rf.commitIndex = min(leaderCommitIndex, lastIndex)
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
+	if rf.role != RoleLeader || rf.commitIndex >= index {
+		return
+	}
+
+	n := len(rf.matchIndex)
+	count := 1 // include leader
+	for serverID := range rf.matchIndex {
+		if serverID == rf.me {
+			continue
+		}
+
+		if rf.matchIndex[serverID] >= index {
+			count++
+		}
+	}
+
+	if count > n/2 { // over majority
+		rf.commitIndex = index
+	}
+}
+
+func (rf *Raft) syncLogsToFollower(server int) {
+	for true {
+		rf.mu.Lock()
+		if rf.role != RoleLeader {
+			rf.mu.Unlock()
+			return
+		}
+
+		nextIndex := rf.nextIndex[server]
+
+		prevIndex := nextIndex - 1
+		prevLog := rf.logs[prevIndex]
+
+		lastIndex := len(rf.logs) - 1
+
+		args := AppendEntriesArg{
+			Term:         rf.currentTerm,
+			LeaderID:     rf.me,
+			PrevLogIndex: prevIndex,
+			PrevLogTerm:  prevLog.Term,
+			Entries:      rf.logs[nextIndex:],
+			LeaderCommit: rf.commitIndex,
+		}
+		reply := AppendEntriesReply{}
+
+		rf.dPrintf("sync logs to server %v: %+v", server, args)
 		rf.mu.Unlock()
-		return
-	}
 
-	args := AppendEntriesArg{
-		Term:         rf.currentTerm,
-		LeaderID:     rf.me,
-		PrevLogIndex: 0, // TODO: fix me
-		PrevLogTerm:  0, // TODO: fix me
-	}
-	rf.mu.Unlock()
+		if !rf.sendAppendEntries(server, &args, &reply) {
+			return
+		}
 
-	reply := AppendEntriesReply{}
+		rf.mu.Lock()
+		if reply.Term > rf.currentTerm {
+			rf.becomeFollower(reply.Term)
+			rf.mu.Unlock()
+			return
+		}
 
-	if !rf._sendAppendEntries(server, &args, &reply) {
-		return
-	}
+		if reply.Success {
+			rf.nextIndex[server] = lastIndex + 1
+			rf.matchIndex[server] = lastIndex // must assure only 1 flight max at the same time, or this may wrong
+			rf.leaderMaybeUpdateCommitIndex(lastIndex)
+			rf.mu.Unlock()
+			return
+		}
 
-	rf.mu.Lock()
-	if reply.Term > rf.currentTerm {
-		rf.becomeFollower(reply.Term)
+		rf.nextIndex[server] = min(1, rf.nextIndex[server]-1) // TODO: snapshot? // TODO: should speed up with faster algorithm
+		rf.mu.Unlock()
 	}
-	rf.mu.Unlock()
 }
 
-func (rf *Raft) _sendAppendEntries(server int, args *AppendEntriesArg, reply *AppendEntriesReply) bool {
+func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArg, reply *AppendEntriesReply) bool {
 	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
 	return ok
+}
+
+func (rf *Raft) heartbeatLoop() {
+	for true {
+		rf.broadcastReplicateSignal()
+
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func (rf *Raft) broadcastReplicateSignal() {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if rf.role != RoleLeader {
+		return
+	}
+
+	for serverID := range rf.peers {
+		if serverID == rf.me {
+			continue
+		}
+
+		select {
+		case rf.replicateSigs[serverID] <- true:
+		default:
+		}
+	}
+}
+
+func (rf *Raft) applyToStateMachineLoop() {
+	for true {
+		time.Sleep(10 * time.Millisecond)
+
+		rf.mu.Lock()
+		commitIndex := rf.commitIndex
+		lastApplied := rf.lastApplied
+		rf.mu.Unlock()
+
+		if lastApplied >= commitIndex {
+			continue
+		}
+
+		for i := lastApplied + 1; i <= commitIndex; i++ {
+			rf.mu.Lock()
+			log := rf.logs[i]
+			rf.mu.Unlock()
+
+			rf.applyCh <- raftapi.ApplyMsg{
+				CommandValid: true,
+				Command:      log.Command,
+				CommandIndex: i,
+			}
+
+			rf.mu.Lock()
+			rf.lastApplied++
+			rf.mu.Unlock()
+		}
+	}
+}
+
+func (rf *Raft) printDebugInfoLoop() {
+	if !Debug {
+		return
+	}
+
+	for true {
+		rf.mu.Lock()
+		rf.dPrintf("commmitIndex: %v lastApplied: %v logs: %v", rf.commitIndex, rf.lastApplied, rf.logs)
+		rf.mu.Unlock()
+
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (rf *Raft) startReplicationWorkers() {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	for serverID := range rf.peers {
+		if serverID == rf.me {
+			continue
+		}
+
+		go func() {
+			for range rf.replicateSigs[serverID] { // keep listening
+				rf.syncLogsToFollower(serverID)
+			}
+		}()
+	}
 }
 
 // the service using Raft (e.g. a k/v server) wants to start
@@ -272,11 +474,27 @@ func (rf *Raft) _sendAppendEntries(server int, args *AppendEntriesArg, reply *Ap
 // term. the third return value is true if this server believes it is
 // the leader.
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
+	// Your code here (3B).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if rf.role != RoleLeader {
+		return -1, -1, false
+	}
+
+	index := len(rf.logs)
+	term := rf.currentTerm
 	isLeader := true
 
-	// Your code here (3B).
+	newEntry := LogEntry{
+		Term:    term,
+		Command: command,
+	}
+	rf.appendLogEntry([]LogEntry{newEntry})
+
+	rf.dPrintf("append new entry: %v", newEntry)
+
+	go rf.broadcastReplicateSignal()
 
 	return index, term, isLeader
 }
@@ -288,13 +506,21 @@ func (rf *Raft) becomeFollower(term int) {
 		rf.votedFor = -1
 	}
 	rf.role = RoleFollower
+
+	rf.dPrintf("become follower")
 }
 
 // must be called with rf.mu held.
 func (rf *Raft) becomeLeader() {
 	rf.role = RoleLeader
 	rf.votedFor = rf.me
-	rf.broadcastHeartbeat()
+
+	rf.initMatchIndex()
+	rf.initNextIndex()
+
+	go rf.broadcastReplicateSignal()
+
+	rf.dPrintf("become leader")
 }
 
 // must be called with rf.mu held.
@@ -302,6 +528,8 @@ func (rf *Raft) becomeCandidate(term int) {
 	rf.role = RoleCandidate
 	rf.currentTerm = term
 	rf.votedFor = rf.me
+
+	rf.dPrintf("become candidate")
 }
 
 func (rf *Raft) maybeStartElection() {
@@ -341,7 +569,7 @@ func (rf *Raft) maybeStartElection() {
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
 
-			DPrintf("[%v] get vote reply: %+v", rf.Brief(), reply)
+			rf.dPrintf("get vote reply from %v: %+v", reply, serverID)
 
 			if reply.Term > rf.currentTerm {
 				rf.becomeFollower(reply.Term)
@@ -351,20 +579,18 @@ func (rf *Raft) maybeStartElection() {
 			if reply.Term < rf.currentTerm ||
 				rf.role != RoleCandidate ||
 				!reply.VoteGranted {
-				DPrintf("[%v] return: %+v", rf.Brief(), reply)
 				return
 			}
 
 			getVotes++
-			if getVotes >= len(rf.peers)/2+1 { // get majority votes
-				DPrintf("[%v] become leader with %v votes", rf.me, getVotes)
+			if getVotes > len(rf.peers)/2 { // get majority votes
 				rf.becomeLeader()
 			}
 		}()
 	}
 }
 
-func (rf *Raft) ticker() {
+func (rf *Raft) electionLoop() {
 	for true {
 
 		// Your code here (3A)
@@ -378,33 +604,51 @@ func (rf *Raft) ticker() {
 	}
 }
 
-func (rf *Raft) heartbeatLoop() {
-	for true {
-		rf.broadcastHeartbeat()
-
-		time.Sleep(150 * time.Millisecond)
-	}
-}
-
-func (rf *Raft) broadcastHeartbeat() {
-	for serverID := range rf.peers {
-		if serverID == rf.me {
-			continue
-		}
-
-		go rf.sendAppendEntries(serverID)
-	}
-}
-
+// must be called with rf.mu held.
 func (rf *Raft) getLastLog() (LogEntry, int) {
 	index := len(rf.logs) - 1
 	return rf.logs[index], index
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) truncateLogEntry(index int) {
+	rf.logs = rf.logs[:index]
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) appendLogEntry(entries []LogEntry) {
+	rf.logs = append(rf.logs, entries...)
 }
 
 // 400 ~ 699 ms
 func (rf *Raft) resetElectionTimeout() {
 	timeout := time.Duration(400+rand.Intn(300)) * time.Millisecond
 	rf.electionTimeout = time.Now().Add(timeout)
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) initMatchIndex() {
+	for i := range rf.matchIndex {
+		rf.matchIndex[i] = 0
+	}
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) initNextIndex() {
+	_, lastIndex := rf.getLastLog()
+
+	for i := range rf.nextIndex {
+		rf.nextIndex[i] = lastIndex + 1
+	}
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) initReplicateSignals() {
+	sigs := make([]chan bool, len(rf.peers))
+	for i := range sigs {
+		sigs[i] = make(chan bool)
+	}
+	rf.replicateSigs = sigs
 }
 
 // the service or tester wants to create a Raft server. the ports
@@ -425,10 +669,18 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 		currentTerm: 0,
 		votedFor:    -1,
+		logs:        []LogEntry{{Term: 0}}, // dummy entry
 
-		role: RoleFollower,
-		logs: []LogEntry{{Term: 0}}, // dummy entry
+		role:        RoleFollower,
+		commitIndex: 0,
+		lastApplied: 0,
+		applyCh:     applyCh,
+
+		nextIndex:     make([]int, len(peers)),
+		matchIndex:    make([]int, len(peers)),
+		replicateSigs: make([]chan bool, len(peers)),
 	}
+	rf.initReplicateSignals()
 	rf.resetElectionTimeout()
 
 	// Your initialization code here (3A, 3B, 3C).
@@ -437,9 +689,15 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.readPersist(persister.ReadRaftState())
 
 	// start ticker goroutine to start elections
-	go rf.ticker()
+	go rf.electionLoop()
 
 	go rf.heartbeatLoop()
+
+	go rf.applyToStateMachineLoop()
+
+	go rf.startReplicationWorkers()
+
+	go rf.printDebugInfoLoop()
 
 	return rf
 }
