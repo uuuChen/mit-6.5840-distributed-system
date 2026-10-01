@@ -355,6 +355,10 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			rf.mu.Unlock()
 			return
 		}
+		if args.Term != rf.currentTerm { // stale response
+			rf.mu.Unlock()
+			return
+		}
 
 		if reply.Success {
 			rf.nextIndex[server] = lastIndex + 1
