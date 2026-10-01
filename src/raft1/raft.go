@@ -337,13 +337,14 @@ func (rf *Raft) syncLogsToFollower(server int) {
 		prevLog := rf.logs[prevIndex]
 
 		lastIndex := len(rf.logs) - 1
+		entries := append([]LogEntry{}, rf.logs[nextIndex:]...)
 
 		args := AppendEntriesArg{
 			Term:         rf.currentTerm,
 			LeaderID:     rf.me,
 			PrevLogIndex: prevIndex,
 			PrevLogTerm:  prevLog.Term,
-			Entries:      rf.logs[nextIndex:],
+			Entries:      entries,
 			LeaderCommit: rf.commitIndex,
 		}
 		reply := AppendEntriesReply{}
@@ -374,7 +375,7 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			return
 		}
 
-		rf.nextIndex[server] = min(1, rf.nextIndex[server]-1) // TODO: snapshot? // TODO: should speed up with faster algorithm
+		rf.nextIndex[server] = max(1, rf.nextIndex[server]-1) // TODO: snapshot? // TODO: should speed up with faster algorithm
 		rf.mu.Unlock()
 	}
 }
@@ -658,7 +659,7 @@ func (rf *Raft) initNextIndex() {
 func (rf *Raft) initReplicateSignals() {
 	sigs := make([]chan bool, len(rf.peers))
 	for i := range sigs {
-		sigs[i] = make(chan bool)
+		sigs[i] = make(chan bool, 1)
 	}
 	rf.replicateSigs = sigs
 }
