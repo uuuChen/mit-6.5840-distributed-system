@@ -295,25 +295,31 @@ func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int, lastSameIndex int)
 // must be called with rf.mu held.
 func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
 	if rf.role != RoleLeader ||
-		rf.commitIndex >= index ||
-		rf.logs[index].Term != rf.currentTerm {
+		rf.commitIndex >= index {
 		return
 	}
 
 	n := len(rf.matchIndex)
-	count := 1 // include leader
-	for serverID := range rf.matchIndex {
-		if serverID == rf.me {
-			continue
+	for i := index; i > rf.commitIndex; i-- {
+		if rf.logs[i].Term != rf.currentTerm {
+			return
 		}
 
-		if rf.matchIndex[serverID] >= index {
-			count++
-		}
-	}
+		count := 1 // include leader
+		for serverID := range rf.matchIndex {
+			if serverID == rf.me {
+				continue
+			}
 
-	if count > n/2 { // over majority
-		rf.commitIndex = index
+			if rf.matchIndex[serverID] >= i {
+				count++
+			}
+		}
+
+		if count > n/2 { // over majority
+			rf.commitIndex = i
+			return
+		}
 	}
 }
 
