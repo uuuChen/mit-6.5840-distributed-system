@@ -294,7 +294,9 @@ func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int) {
 
 // must be called with rf.mu held.
 func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
-	if rf.role != RoleLeader || rf.commitIndex >= index {
+	if rf.role != RoleLeader ||
+		rf.commitIndex >= index ||
+		rf.logs[index].Term != rf.currentTerm {
 		return
 	}
 
