@@ -263,6 +263,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	j := 0
 	for i := args.PrevLogIndex + 1; i < len(rf.logs); i++ {
 		if j >= len(args.Entries) {
+			rf.maybeUpdateCommitIndex(args.LeaderCommit, i-1)
 			*reply = replyF(true)
 			return
 		}
@@ -277,19 +278,18 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	rf.appendLogEntry(args.Entries[j:])
 
 	// update commit index
-	rf.maybeUpdateCommitIndex(args.LeaderCommit)
+	rf.maybeUpdateCommitIndex(args.LeaderCommit, len(rf.logs)-1)
 
 	*reply = replyF(true)
 }
 
 // must be called with rf.mu held.
-func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int) {
+func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int, lastSameIndex int) {
 	if rf.commitIndex >= leaderCommitIndex {
 		return
 	}
 
-	lastIndex := len(rf.logs) - 1
-	rf.commitIndex = min(leaderCommitIndex, lastIndex)
+	rf.commitIndex = min(leaderCommitIndex, lastSameIndex)
 }
 
 // must be called with rf.mu held.
