@@ -362,7 +362,7 @@ func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
 
 	n := len(rf.matchIndex)
 	for i := index; i > rf.commitIndex; i-- {
-		if rf.logs[i].Term != rf.currentTerm {
+		if rf.logs[i].Term < rf.currentTerm {
 			return
 		}
 
@@ -428,8 +428,8 @@ func (rf *Raft) syncLogsToFollower(server int) {
 		}
 
 		if reply.Success {
-			rf.nextIndex[server] = lastIndex + 1
-			rf.matchIndex[server] = lastIndex // must assure only 1 flight max at the same time, or this may wrong
+			rf.nextIndex[server] = max(rf.nextIndex[server], lastIndex+1)
+			rf.matchIndex[server] = max(rf.matchIndex[server], lastIndex)
 			rf.leaderMaybeUpdateCommitIndex(lastIndex)
 			rf.mu.Unlock()
 			return
@@ -542,7 +542,7 @@ func (rf *Raft) startReplicationWorkers() {
 
 		go func() {
 			for range rf.replicateSigs[serverID] { // keep listening
-				rf.syncLogsToFollower(serverID)
+				go rf.syncLogsToFollower(serverID)
 			}
 		}()
 	}
