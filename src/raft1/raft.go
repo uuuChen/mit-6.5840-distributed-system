@@ -705,6 +705,9 @@ func (rf *Raft) truncateLogEntry(index int) {
 
 // must be called with rf.mu held.
 func (rf *Raft) appendLogEntry(entries []LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
 	rf.logs = append(rf.logs, entries...)
 	rf.persist()
 }
