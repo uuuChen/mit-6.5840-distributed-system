@@ -252,6 +252,29 @@ type AppendEntriesArg struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+	XTerm   int
+	XIndex  int
+	XLen    int
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) getTermFirstIndex(term int) int {
+	for i := 0; i < len(rf.logs); i++ {
+		if rf.logs[i].Term == term {
+			return i
+		}
+	}
+	return -1
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) getTermLastIndex(term int) int {
+	for i := len(rf.logs) - 1; i >= 0; i-- {
+		if rf.logs[i].Term == term {
+			return i
+		}
+	}
+	return -1
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply) {
@@ -260,12 +283,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 	rf.dPrintf("receive AppendEntries RPC: %+v", *args)
 
-	replyF := func(success bool) AppendEntriesReply {
-		return AppendEntriesReply{Term: rf.currentTerm, Success: success}
+	replySuccess := func() AppendEntriesReply {
+		return AppendEntriesReply{
+			Term:    rf.currentTerm,
+			Success: true,
+		}
+	}
+	replyFailure := func(xTerm, xIndex, xLen int) AppendEntriesReply {
+		return AppendEntriesReply{
+			Term:    rf.currentTerm,
+			Success: false,
+			XTerm:   xTerm,
+			XIndex:  xIndex,
+			XLen:    xLen,
+		}
 	}
 
 	if args.Term < rf.currentTerm {
-		*reply = replyF(false)
+		*reply = replyFailure(-1, -1, -1)
 		return
 	}
 
@@ -274,9 +309,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 	// rf.currentTerm must equal to args.Term now
 
-	if args.PrevLogIndex >= len(rf.logs) ||
-		rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
-		*reply = replyF(false)
+	if args.PrevLogIndex >= len(rf.logs) {
+		*reply = replyFailure(-1, -1, len(rf.logs))
+		return
+	}
+
+	term := rf.logs[args.PrevLogIndex].Term
+	if term != args.PrevLogTerm {
+		*reply = replyFailure(term, rf.getTermFirstIndex(term), -1)
 		return
 	}
 
@@ -285,7 +325,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	for i := args.PrevLogIndex + 1; i < len(rf.logs); i++ {
 		if j >= len(args.Entries) {
 			rf.maybeUpdateCommitIndex(args.LeaderCommit, i-1)
-			*reply = replyF(true)
+			*reply = replySuccess()
 			return
 		}
 
@@ -301,7 +341,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	// update commit index
 	rf.maybeUpdateCommitIndex(args.LeaderCommit, len(rf.logs)-1)
 
-	*reply = replyF(true)
+	*reply = replySuccess()
 }
 
 // must be called with rf.mu held.
@@ -382,8 +422,7 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			rf.becomeFollower(reply.Term)
 			rf.mu.Unlock()
 			return
-		}
-		if args.Term != rf.currentTerm { // stale response
+		} else if args.Term < rf.currentTerm { // stale response
 			rf.mu.Unlock()
 			return
 		}
@@ -396,7 +435,20 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			return
 		}
 
-		rf.nextIndex[server] = max(1, rf.nextIndex[server]-1) // TODO: snapshot? // TODO: should speed up with faster algorithm
+		// failure // TODO: snapshot
+		if reply.XLen != -1 {
+			rf.nextIndex[server] = reply.XLen
+		} else if reply.XTerm != -1 {
+			idx := rf.getTermLastIndex(reply.XTerm)
+			if idx != -1 { // leader has XTerm
+				rf.nextIndex[server] = idx + 1
+			} else {
+				rf.nextIndex[server] = reply.XIndex
+			}
+		} else {
+			rf.nextIndex[server]--
+		}
+
 		rf.mu.Unlock()
 	}
 }
