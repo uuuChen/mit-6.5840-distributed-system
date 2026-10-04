@@ -9,12 +9,15 @@ package raft
 
 import (
 	//	"bytes"
+	"bytes"
 	"fmt"
+	"log"
 	"math/rand"
 	"sync"
 	"time"
 
 	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	tester "6.5840/tester1"
@@ -79,35 +82,51 @@ func (rf *Raft) GetState() (int, bool) {
 // second argument to persister.Save().
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
+
+// must be called with rf.mu held.
 func (rf *Raft) persist() {
 	// Your code here (3C).
 	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+
+	e.Encode(rf.currentTerm)
+	e.Encode(rf.votedFor)
+	e.Encode(rf.logs)
+
+	raftstate := w.Bytes()
+	rf.persister.Save(raftstate, nil) // TODO: pass the current snapshot
 }
 
 // restore previously persisted state.
 func (rf *Raft) readPersist(data []byte) {
-	if data == nil || len(data) < 1 { // bootstrap without any state?
-		return
-	}
 	// Your code here (3C).
 	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	if len(data) < 1 { // bootstrap without any state?
+		return
+	}
+
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var currentTerm int
+	var votedFor int
+	var logs []LogEntry
+
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&logs) != nil {
+		log.Fatal("Failed to decode")
+		return
+	}
+
+	rf.currentTerm = currentTerm
+	rf.votedFor = votedFor
+	rf.logs = logs
 }
 
 // how many bytes in Raft's persisted log?
@@ -183,8 +202,10 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.dPrintf("vote: %v", args.CandidateID)
 
 	rf.votedFor = args.CandidateID
-	rf.resetElectionTimeout()
 	reply.VoteGranted = true
+	rf.resetElectionTimeout()
+
+	rf.persist()
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -231,6 +252,29 @@ type AppendEntriesArg struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+	XTerm   int
+	XIndex  int
+	XLen    int
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) getTermFirstIndex(term int) int {
+	for i := 0; i < len(rf.logs); i++ {
+		if rf.logs[i].Term == term {
+			return i
+		}
+	}
+	return -1
+}
+
+// must be called with rf.mu held.
+func (rf *Raft) getTermLastIndex(term int) int {
+	for i := len(rf.logs) - 1; i >= 0; i-- {
+		if rf.logs[i].Term == term {
+			return i
+		}
+	}
+	return -1
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply) {
@@ -239,12 +283,24 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 	rf.dPrintf("receive AppendEntries RPC: %+v", *args)
 
-	replyF := func(success bool) AppendEntriesReply {
-		return AppendEntriesReply{Term: rf.currentTerm, Success: success}
+	replySuccess := func() AppendEntriesReply {
+		return AppendEntriesReply{
+			Term:    rf.currentTerm,
+			Success: true,
+		}
+	}
+	replyFailure := func(xTerm, xIndex, xLen int) AppendEntriesReply {
+		return AppendEntriesReply{
+			Term:    rf.currentTerm,
+			Success: false,
+			XTerm:   xTerm,
+			XIndex:  xIndex,
+			XLen:    xLen,
+		}
 	}
 
 	if args.Term < rf.currentTerm {
-		*reply = replyF(false)
+		*reply = replyFailure(-1, -1, -1)
 		return
 	}
 
@@ -253,9 +309,14 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 	// rf.currentTerm must equal to args.Term now
 
-	if args.PrevLogIndex >= len(rf.logs) ||
-		rf.logs[args.PrevLogIndex].Term != args.PrevLogTerm {
-		*reply = replyF(false)
+	if args.PrevLogIndex >= len(rf.logs) {
+		*reply = replyFailure(-1, -1, len(rf.logs))
+		return
+	}
+
+	term := rf.logs[args.PrevLogIndex].Term
+	if term != args.PrevLogTerm {
+		*reply = replyFailure(term, rf.getTermFirstIndex(term), -1)
 		return
 	}
 
@@ -264,7 +325,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	for i := args.PrevLogIndex + 1; i < len(rf.logs); i++ {
 		if j >= len(args.Entries) {
 			rf.maybeUpdateCommitIndex(args.LeaderCommit, i-1)
-			*reply = replyF(true)
+			*reply = replySuccess()
 			return
 		}
 
@@ -280,7 +341,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	// update commit index
 	rf.maybeUpdateCommitIndex(args.LeaderCommit, len(rf.logs)-1)
 
-	*reply = replyF(true)
+	*reply = replySuccess()
 }
 
 // must be called with rf.mu held.
@@ -301,7 +362,7 @@ func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
 
 	n := len(rf.matchIndex)
 	for i := index; i > rf.commitIndex; i-- {
-		if rf.logs[i].Term != rf.currentTerm {
+		if rf.logs[i].Term < rf.currentTerm {
 			return
 		}
 
@@ -361,21 +422,33 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			rf.becomeFollower(reply.Term)
 			rf.mu.Unlock()
 			return
-		}
-		if args.Term != rf.currentTerm { // stale response
+		} else if args.Term < rf.currentTerm { // stale response
 			rf.mu.Unlock()
 			return
 		}
 
 		if reply.Success {
-			rf.nextIndex[server] = lastIndex + 1
-			rf.matchIndex[server] = lastIndex // must assure only 1 flight max at the same time, or this may wrong
+			rf.nextIndex[server] = max(rf.nextIndex[server], lastIndex+1)
+			rf.matchIndex[server] = max(rf.matchIndex[server], lastIndex)
 			rf.leaderMaybeUpdateCommitIndex(lastIndex)
 			rf.mu.Unlock()
 			return
 		}
 
-		rf.nextIndex[server] = max(1, rf.nextIndex[server]-1) // TODO: snapshot? // TODO: should speed up with faster algorithm
+		// failure // TODO: snapshot
+		if reply.XLen != -1 {
+			rf.nextIndex[server] = reply.XLen
+		} else if reply.XTerm != -1 {
+			idx := rf.getTermLastIndex(reply.XTerm)
+			if idx != -1 { // leader has XTerm
+				rf.nextIndex[server] = idx + 1
+			} else {
+				rf.nextIndex[server] = reply.XIndex
+			}
+		} else {
+			rf.nextIndex[server]--
+		}
+
 		rf.mu.Unlock()
 	}
 }
@@ -451,7 +524,7 @@ func (rf *Raft) printDebugInfoLoop() {
 
 	for true {
 		rf.mu.Lock()
-		rf.dPrintf("commmitIndex: %v lastApplied: %v logs: %v", rf.commitIndex, rf.lastApplied, rf.logs)
+		rf.dPrintf("commmitIndex: %v lastApplied: %v", rf.commitIndex, rf.lastApplied)
 		rf.mu.Unlock()
 
 		time.Sleep(50 * time.Millisecond)
@@ -469,7 +542,7 @@ func (rf *Raft) startReplicationWorkers() {
 
 		go func() {
 			for range rf.replicateSigs[serverID] { // keep listening
-				rf.syncLogsToFollower(serverID)
+				go rf.syncLogsToFollower(serverID)
 			}
 		}()
 	}
@@ -517,6 +590,7 @@ func (rf *Raft) becomeFollower(term int) {
 	if term > rf.currentTerm {
 		rf.currentTerm = term
 		rf.votedFor = -1
+		rf.persist()
 	}
 	rf.role = RoleFollower
 
@@ -527,6 +601,7 @@ func (rf *Raft) becomeFollower(term int) {
 func (rf *Raft) becomeLeader() {
 	rf.role = RoleLeader
 	rf.votedFor = rf.me
+	rf.persist()
 
 	rf.initMatchIndex()
 	rf.initNextIndex()
@@ -541,7 +616,7 @@ func (rf *Raft) becomeCandidate(term int) {
 	rf.role = RoleCandidate
 	rf.currentTerm = term
 	rf.votedFor = rf.me
-
+	rf.persist()
 	rf.dPrintf("become candidate")
 }
 
@@ -630,7 +705,11 @@ func (rf *Raft) truncateLogEntry(index int) {
 
 // must be called with rf.mu held.
 func (rf *Raft) appendLogEntry(entries []LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
 	rf.logs = append(rf.logs, entries...)
+	rf.persist()
 }
 
 // 400 ~ 699 ms
