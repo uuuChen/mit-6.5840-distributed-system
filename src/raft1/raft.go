@@ -36,6 +36,12 @@ type LogEntry struct {
 	Command interface{}
 }
 
+type Logs struct {
+	Entries           []LogEntry
+	LastIncludedTerm  int
+	LastIncludedIndex int
+}
+
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -49,7 +55,7 @@ type Raft struct {
 	// Persistent state on all servers
 	currentTerm int
 	votedFor    int
-	logs        []LogEntry
+	logs        Logs
 
 	// volatile state on all servers
 	role            Role
@@ -57,6 +63,8 @@ type Raft struct {
 	lastApplied     int
 	electionTimeout time.Time
 	applyCh         chan raftapi.ApplyMsg
+	snapshot        []byte
+	pendingSnapshot []byte // pending to be applied
 
 	// volatile state on leader
 	nextIndex     []int
@@ -95,11 +103,11 @@ func (rf *Raft) persist() {
 	e.Encode(rf.logs)
 
 	raftstate := w.Bytes()
-	rf.persister.Save(raftstate, nil) // TODO: pass the current snapshot
+	rf.persister.Save(raftstate, rf.snapshot)
 }
 
 // restore previously persisted state.
-func (rf *Raft) readPersist(data []byte) {
+func (rf *Raft) readPersist(data, snapshot []byte) {
 	// Your code here (3C).
 	// Example:
 
@@ -115,7 +123,7 @@ func (rf *Raft) readPersist(data []byte) {
 
 	var currentTerm int
 	var votedFor int
-	var logs []LogEntry
+	var logs Logs
 
 	if d.Decode(&currentTerm) != nil ||
 		d.Decode(&votedFor) != nil ||
@@ -127,6 +135,8 @@ func (rf *Raft) readPersist(data []byte) {
 	rf.currentTerm = currentTerm
 	rf.votedFor = votedFor
 	rf.logs = logs
+	rf.lastApplied = rf.logs.LastIncludedIndex
+	rf.snapshot = snapshot
 }
 
 // how many bytes in Raft's persisted log?
@@ -142,7 +152,22 @@ func (rf *Raft) PersistBytes() int {
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	// Your code here (3D).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 
+	if index <= rf.logs.LastIncludedIndex { // stale snapshot
+		return
+	}
+
+	rf.dPrintf("receive snapshot (snapshotIndex %v, commitIndex %v, log brief %v)",
+		index, rf.commitIndex, rf.logs.Brief())
+
+	rf.logs.compact(index)
+
+	rf.dPrintf("after snapshot (snapshotIndex %v, commitIndex %v, log brief %v, logs %v)",
+		index, rf.commitIndex, rf.logs.Brief(), rf.logs.all())
+	rf.snapshot = snapshot
+	rf.persist()
 }
 
 // example RequestVote RPC arguments structure.
@@ -164,13 +189,17 @@ type RequestVoteReply struct {
 }
 
 func (rf *Raft) Brief() string {
-	return fmt.Sprintf("[Term %v][Me %v][VoteFor %v][Role %v]", rf.currentTerm, rf.me, rf.votedFor, rf.role)
+	return fmt.Sprintf("[Term %v][Me %v][VoteFor %v][Role %v]%v", rf.currentTerm, rf.me, rf.votedFor, rf.role, rf.logs.Brief())
 }
 
 func (rf *Raft) dPrintf(format string, a ...interface{}) {
 	if Debug {
 		DPrintf(rf.Brief()+" "+format, a...)
 	}
+}
+
+func (rf *Raft) Fatalf(format string, a ...interface{}) {
+	log.Fatalf(rf.Brief()+" "+format, a...)
 }
 
 // example RequestVote RPC handler.
@@ -193,7 +222,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		return
 	}
 
-	lastLog, lastLogIndex := rf.getLastLog()
+	lastLog, lastLogIndex := rf.logs.last()
 	if !(lastLog.Term < args.LastLogTerm ||
 		(lastLog.Term == args.LastLogTerm && lastLogIndex <= args.LastLogIndex)) {
 		return
@@ -257,11 +286,66 @@ type AppendEntriesReply struct {
 	XLen    int
 }
 
+type InstallSnapshotArg struct {
+	Term              int
+	LeaderID          int
+	LastIncludedIndex int
+	LastIncludedTerm  int
+	Data              []byte
+}
+
+type InstallSnapshotReply struct {
+	Term int
+}
+
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArg, reply *InstallSnapshotReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	snapIndex := args.LastIncludedIndex
+	snapTerm := args.LastIncludedTerm
+
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		return
+	} else if args.Term > rf.currentTerm {
+		rf.becomeFollower(args.Term)
+		reply.Term = args.Term
+	}
+
+	if snapIndex <= rf.logs.LastIncludedIndex { // stale snapshot
+		return
+	}
+
+	rf.snapshot = args.Data
+	rf.pendingSnapshot = args.Data
+	rf.maybeUpdateCommitIndex(snapIndex, snapIndex)
+
+	if rf.logs.isValid(snapIndex) {
+		log := rf.logs.entry(snapIndex)
+		if log.Term == snapTerm {
+			rf.dPrintf("compact snapshot (snapIndex %v)", snapIndex)
+			rf.logs.compact(snapIndex)
+			return
+		}
+	}
+
+	rf.dPrintf("discard all, (snapTerm %v, snapIndex %v, commitIndex %v, lastIndex %v)",
+		snapTerm, snapIndex, rf.commitIndex, rf.logs.lastIndex())
+	rf.logs.discardAll(snapIndex, snapTerm)
+}
+
+func (rf *Raft) sendInstallSnapshot(server int, args *InstallSnapshotArg, reply *InstallSnapshotReply) bool {
+	ok := rf.peers[server].Call("Raft.InstallSnapshot", args, reply)
+	return ok
+}
+
 // must be called with rf.mu held.
 func (rf *Raft) getTermFirstIndex(term int) int {
-	for i := 0; i < len(rf.logs); i++ {
-		if rf.logs[i].Term == term {
-			return i
+	logs := rf.logs.all()
+	for i := 0; i < len(logs); i++ {
+		if logs[i].Term == term {
+			return rf.logs.index(i)
 		}
 	}
 	return -1
@@ -269,12 +353,105 @@ func (rf *Raft) getTermFirstIndex(term int) int {
 
 // must be called with rf.mu held.
 func (rf *Raft) getTermLastIndex(term int) int {
-	for i := len(rf.logs) - 1; i >= 0; i-- {
-		if rf.logs[i].Term == term {
-			return i
+	logs := rf.logs.all()
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Term == term {
+			return rf.logs.index(i)
 		}
 	}
 	return -1
+}
+
+// must be called with rf.mu held.
+func (l *Logs) Brief() string {
+	return fmt.Sprintf("[LastIncludedIndex %v][LastIncludedTerm %v][LastIndex %v]", l.LastIncludedIndex, l.LastIncludedTerm, l.lastIndex())
+}
+
+// must be called with rf.mu held.
+func (l *Logs) isValid(index int) bool {
+	return l.firstIndex() <= index && index <= l.lastIndex()
+}
+
+// must be called with rf.mu held.
+func (l *Logs) append(entries []LogEntry) {
+	l.Entries = append(l.Entries, entries...)
+}
+
+// must be called with rf.mu held.
+// index must be in [lastIncludedIndex, lastLogIndex].
+func (l *Logs) entry(index int) LogEntry {
+	sliceIndex := index - l.LastIncludedIndex
+	return l.Entries[sliceIndex]
+}
+
+// must be called with rf.mu held.
+// startIndex must be in [lastIncludedIndex, lastLogIndex+1].
+func (l *Logs) startFrom(startIndex int) []LogEntry {
+	sliceIndex := startIndex - l.LastIncludedIndex
+	return l.Entries[sliceIndex:]
+}
+
+// must be called with rf.mu held.
+func (l *Logs) all() []LogEntry {
+	return l.Entries
+}
+
+// must be called with rf.mu held.
+func (l *Logs) index(sliceIndex int) int {
+	return l.LastIncludedIndex + sliceIndex
+}
+
+// must be called with rf.mu held.
+func (l *Logs) firstIndex() int {
+	return l.LastIncludedIndex
+}
+
+// must be called with rf.mu held.
+func (l *Logs) lastIndex() int {
+	return l.LastIncludedIndex + len(l.Entries) - 1
+}
+
+// must be called with rf.mu held.
+func (l *Logs) first() (LogEntry, int) {
+	index := l.firstIndex()
+	return l.entry(index), index
+}
+
+// must be called with rf.mu held.
+func (l *Logs) last() (LogEntry, int) {
+	index := l.lastIndex()
+	return l.entry(index), index
+}
+
+// must be called with rf.mu held.
+func (l *Logs) discardAll(snapshotIndex, snapshotTerm int) {
+	l.Entries = []LogEntry{
+		{Term: snapshotTerm},
+	}
+
+	l.LastIncludedIndex = snapshotIndex
+	l.LastIncludedTerm = snapshotTerm
+}
+
+// must be called with rf.mu held.
+func (l *Logs) compact(snapshotIndex int) {
+	l.truncateFromHead(snapshotIndex)
+	l.LastIncludedIndex = snapshotIndex
+
+	firstLog, _ := l.first()
+	l.LastIncludedTerm = firstLog.Term
+}
+
+// must be called with rf.mu held.
+func (l *Logs) truncateFromHead(excludedIndex int) {
+	sliceIndex := excludedIndex - l.LastIncludedIndex
+	l.Entries = l.Entries[sliceIndex:]
+}
+
+// must be called with rf.mu held.
+func (l *Logs) truncateFromTail(includedIndex int) {
+	sliceIndex := includedIndex - l.LastIncludedIndex
+	l.Entries = l.Entries[:sliceIndex]
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply) {
@@ -309,37 +486,42 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 
 	// rf.currentTerm must equal to args.Term now
 
-	if args.PrevLogIndex >= len(rf.logs) {
-		*reply = replyFailure(-1, -1, len(rf.logs))
-		return
-	}
+	firstIndex := rf.logs.firstIndex()
+	lastIndex := rf.logs.lastIndex()
 
-	term := rf.logs[args.PrevLogIndex].Term
-	if term != args.PrevLogTerm {
-		*reply = replyFailure(term, rf.getTermFirstIndex(term), -1)
+	if args.PrevLogIndex < firstIndex {
+	} else if args.PrevLogIndex > lastIndex {
+		*reply = replyFailure(-1, -1, lastIndex+1)
 		return
+	} else { // [firstIndex, lastIndex]
+		term := rf.logs.entry(args.PrevLogIndex).Term
+		if term != args.PrevLogTerm {
+			*reply = replyFailure(term, rf.getTermFirstIndex(term), -1)
+			return
+		}
 	}
 
 	// sync logs
-	j := 0
-	for i := args.PrevLogIndex + 1; i < len(rf.logs); i++ {
-		if j >= len(args.Entries) {
-			rf.maybeUpdateCommitIndex(args.LeaderCommit, i-1)
-			*reply = replySuccess()
-			return
-		}
+	for k, entry := range args.Entries {
+		index := args.PrevLogIndex + 1 + k
 
-		if rf.logs[i].Term != args.Entries[j].Term {
-			rf.truncateLogEntry(i)
+		if index <= firstIndex { // index is in snapshot, so we can skip those indices in snapshot
+			continue
+		}
+		if index > lastIndex {
+			rf.appendLogEntry(args.Entries[k:])
 			break
 		}
 
-		j++
+		if rf.logs.entry(index).Term != entry.Term {
+			rf.logs.truncateFromTail(index)
+			rf.appendLogEntry(args.Entries[k:])
+			break
+		}
 	}
-	rf.appendLogEntry(args.Entries[j:])
 
 	// update commit index
-	rf.maybeUpdateCommitIndex(args.LeaderCommit, len(rf.logs)-1)
+	rf.maybeUpdateCommitIndex(args.LeaderCommit, rf.logs.lastIndex())
 
 	*reply = replySuccess()
 }
@@ -362,7 +544,7 @@ func (rf *Raft) leaderMaybeUpdateCommitIndex(index int) {
 
 	n := len(rf.matchIndex)
 	for i := index; i > rf.commitIndex; i-- {
-		if rf.logs[i].Term < rf.currentTerm {
+		if rf.logs.entry(i).Term < rf.currentTerm {
 			return
 		}
 
@@ -393,18 +575,53 @@ func (rf *Raft) syncLogsToFollower(server int) {
 		}
 
 		nextIndex := rf.nextIndex[server]
-
 		prevIndex := nextIndex - 1
-		prevLog := rf.logs[prevIndex]
 
-		lastIndex := len(rf.logs) - 1
-		entries := append([]LogEntry{}, rf.logs[nextIndex:]...)
+		firstIndex := rf.logs.firstIndex()
+		lastIndex := rf.logs.lastIndex()
+
+		if prevIndex < firstIndex { // need to send snapshot
+			args := InstallSnapshotArg{
+				Term:              rf.currentTerm,
+				LeaderID:          rf.me,
+				LastIncludedIndex: rf.logs.LastIncludedIndex,
+				LastIncludedTerm:  rf.logs.LastIncludedTerm,
+				Data:              rf.snapshot,
+			}
+			reply := InstallSnapshotReply{}
+			rf.dPrintf("send snapshot to [%v]", server)
+			rf.mu.Unlock()
+
+			if !rf.sendInstallSnapshot(server, &args, &reply) {
+				return
+			}
+
+			rf.mu.Lock()
+			if reply.Term > rf.currentTerm {
+				rf.becomeFollower(args.Term)
+				rf.mu.Unlock()
+				return
+			} else if reply.Term < rf.currentTerm {
+				rf.mu.Unlock()
+				return
+			}
+
+			nextIndex = firstIndex + 1
+			prevIndex = firstIndex
+
+			if nextIndex < rf.logs.firstIndex() {
+				rf.mu.Unlock()
+				return
+			}
+		}
+
+		entries := append([]LogEntry{}, rf.logs.startFrom(nextIndex)...)
 
 		args := AppendEntriesArg{
 			Term:         rf.currentTerm,
 			LeaderID:     rf.me,
 			PrevLogIndex: prevIndex,
-			PrevLogTerm:  prevLog.Term,
+			PrevLogTerm:  rf.logs.entry(prevIndex).Term,
 			Entries:      entries,
 			LeaderCommit: rf.commitIndex,
 		}
@@ -435,7 +652,7 @@ func (rf *Raft) syncLogsToFollower(server int) {
 			return
 		}
 
-		// failure // TODO: snapshot
+		// failure
 		if reply.XLen != -1 {
 			rf.nextIndex[server] = reply.XLen
 		} else if reply.XTerm != -1 {
@@ -446,6 +663,7 @@ func (rf *Raft) syncLogsToFollower(server int) {
 				rf.nextIndex[server] = reply.XIndex
 			}
 		} else {
+			// would not be in here normally
 			rf.nextIndex[server]--
 		}
 
@@ -486,34 +704,53 @@ func (rf *Raft) broadcastReplicateSignal() {
 	}
 }
 
-func (rf *Raft) applyToStateMachineLoop() {
+func (rf *Raft) applyToStateMachineLoop() { // TODO: process pending snapshot
 	for true {
-		time.Sleep(10 * time.Millisecond)
-
 		rf.mu.Lock()
 		commitIndex := rf.commitIndex
 		lastApplied := rf.lastApplied
-		rf.mu.Unlock()
 
 		if lastApplied >= commitIndex {
+			time.Sleep(10 * time.Millisecond)
+			rf.mu.Unlock()
 			continue
 		}
 
-		for i := lastApplied + 1; i <= commitIndex; i++ {
-			rf.mu.Lock()
-			log := rf.logs[i]
+		snapshot := rf.pendingSnapshot
+		if snapshot != nil { // need to apply snapshot
+			snapshotTerm := rf.logs.LastIncludedTerm
+			snapshotIndex := rf.logs.LastIncludedIndex
+			rf.pendingSnapshot = nil
 			rf.mu.Unlock()
 
 			rf.applyCh <- raftapi.ApplyMsg{
-				CommandValid: true,
-				Command:      log.Command,
-				CommandIndex: i,
+				SnapshotValid: true,
+				Snapshot:      snapshot,
+				SnapshotTerm:  snapshotTerm,
+				SnapshotIndex: snapshotIndex,
 			}
 
 			rf.mu.Lock()
-			rf.lastApplied++
+			rf.lastApplied = max(rf.lastApplied, snapshotIndex)
+			rf.dPrintf("apply snapshot (lastApplied: %v)", rf.lastApplied)
 			rf.mu.Unlock()
+			continue
 		}
+
+		applyIndex := lastApplied + 1
+
+		log := rf.logs.entry(applyIndex)
+		rf.mu.Unlock()
+
+		rf.applyCh <- raftapi.ApplyMsg{
+			CommandValid: true,
+			Command:      log.Command,
+			CommandIndex: applyIndex,
+		}
+
+		rf.mu.Lock()
+		rf.lastApplied = max(rf.lastApplied, applyIndex)
+		rf.mu.Unlock()
 	}
 }
 
@@ -568,7 +805,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 		return -1, -1, false
 	}
 
-	index := len(rf.logs)
+	index := rf.logs.lastIndex() + 1
 	term := rf.currentTerm
 	isLeader := true
 
@@ -631,7 +868,7 @@ func (rf *Raft) maybeStartElection() {
 	rf.becomeCandidate(newTerm)
 	rf.resetElectionTimeout()
 
-	lastLog, lastLogIndex := rf.getLastLog()
+	lastLog, lastLogIndex := rf.logs.last()
 
 	args := RequestVoteArgs{
 		Term:         rf.currentTerm,
@@ -693,22 +930,12 @@ func (rf *Raft) electionLoop() {
 }
 
 // must be called with rf.mu held.
-func (rf *Raft) getLastLog() (LogEntry, int) {
-	index := len(rf.logs) - 1
-	return rf.logs[index], index
-}
-
-// must be called with rf.mu held.
-func (rf *Raft) truncateLogEntry(index int) {
-	rf.logs = rf.logs[:index]
-}
-
-// must be called with rf.mu held.
 func (rf *Raft) appendLogEntry(entries []LogEntry) {
 	if len(entries) == 0 {
 		return
 	}
-	rf.logs = append(rf.logs, entries...)
+
+	rf.logs.append(entries)
 	rf.persist()
 }
 
@@ -727,7 +954,7 @@ func (rf *Raft) initMatchIndex() {
 
 // must be called with rf.mu held.
 func (rf *Raft) initNextIndex() {
-	_, lastIndex := rf.getLastLog()
+	lastIndex := rf.logs.lastIndex()
 
 	for i := range rf.nextIndex {
 		rf.nextIndex[i] = lastIndex + 1
@@ -761,12 +988,18 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 		currentTerm: 0,
 		votedFor:    -1,
-		logs:        []LogEntry{{Term: 0}}, // dummy entry
+		logs: Logs{
+			Entries:           []LogEntry{{Term: 0}}, // dummy entry,
+			LastIncludedTerm:  0,
+			LastIncludedIndex: 0,
+		},
 
-		role:        RoleFollower,
-		commitIndex: 0,
-		lastApplied: 0,
-		applyCh:     applyCh,
+		role:            RoleFollower,
+		commitIndex:     0,
+		lastApplied:     0,
+		applyCh:         applyCh,
+		snapshot:        nil,
+		pendingSnapshot: nil,
 
 		nextIndex:     make([]int, len(peers)),
 		matchIndex:    make([]int, len(peers)),
@@ -778,7 +1011,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	// Your initialization code here (3A, 3B, 3C).
 
 	// initialize from state persisted before a crash
-	rf.readPersist(persister.ReadRaftState())
+	rf.readPersist(persister.ReadRaftState(), persister.ReadSnapshot())
 
 	// start ticker goroutine to start elections
 	go rf.electionLoop()
