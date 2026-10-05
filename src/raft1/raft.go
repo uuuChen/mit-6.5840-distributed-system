@@ -711,8 +711,8 @@ func (rf *Raft) applyToStateMachineLoop() { // TODO: process pending snapshot
 		lastApplied := rf.lastApplied
 
 		if lastApplied >= commitIndex {
-			time.Sleep(10 * time.Millisecond)
 			rf.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
 
