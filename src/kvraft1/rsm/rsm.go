@@ -1,22 +1,28 @@
 package rsm
 
 import (
+	"fmt"
+	"log"
 	"sync"
+	"time"
+
+	"math/rand"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
-	"6.5840/raft1"
+	raft "6.5840/raft1"
 	"6.5840/raftapi"
-	"6.5840/tester1"
-
+	tester "6.5840/tester1"
 )
 
 type Op struct {
 	// Your definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
+	Me  int
+	ID  string
+	Req any
 }
-
 
 // A server (i.e., ../server.go) that wants to replicate itself calls
 // MakeRSM and must implement the StateMachine interface.  This
@@ -37,6 +43,8 @@ type RSM struct {
 	applyCh      chan raftapi.ApplyMsg
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
+	debug        bool
+	submitCh     map[string]chan any
 	// Your definitions here.
 }
 
@@ -61,10 +69,15 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
+		debug:        true,
+		submitCh:     make(map[string]chan any),
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+
+	go rsm.handleApplyMessages()
+
 	return rsm
 }
 
@@ -72,6 +85,15 @@ func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
 }
 
+func (rsm *RSM) brief() string {
+	return fmt.Sprintf("[me %v]", rsm.me)
+}
+
+func (rsm *RSM) dPrintf(format string, a ...interface{}) {
+	if rsm.debug {
+		log.Printf(rsm.brief()+" "+format, a...)
+	}
+}
 
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
@@ -83,5 +105,73 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	// is the argument to Submit and id is a unique id for the op.
 
 	// your code here
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	rsm.mu.Lock()
+	id := randValue(8)
+	command := Op{
+		Me:  rsm.me,
+		ID:  id,
+		Req: req,
+	}
+
+	_, startTerm, isLeader := rsm.rf.Start(command)
+	if !isLeader {
+		rsm.mu.Unlock()
+		return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	}
+
+	rsm.submitCh[id] = make(chan any)
+
+	ch := rsm.submitCh[id]
+	rsm.mu.Unlock()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	var result any
+
+waitLoop:
+	for {
+		select {
+		case result = <-ch:
+			break waitLoop
+		case <-ticker.C:
+			curTerm, isLeader := rsm.rf.GetState()
+			if startTerm < curTerm || !isLeader {
+				return rpc.ErrWrongLeader, nil
+			}
+		}
+	}
+
+	rsm.mu.Lock()
+	delete(rsm.submitCh, id)
+	rsm.mu.Unlock()
+
+	return rpc.OK, result
+}
+
+func (rsm *RSM) handleApplyMessages() {
+	for msg := range rsm.applyCh {
+		op := msg.Command.(Op)
+		result := rsm.sm.DoOp(op.Req)
+
+		rsm.mu.Lock()
+		ch, ok := rsm.submitCh[op.ID]
+		if !ok {
+			rsm.mu.Unlock()
+			continue
+		}
+		rsm.mu.Unlock()
+
+		go func() {
+			ch <- result
+		}()
+	}
+}
+
+func randValue(n int) string {
+	const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = letterBytes[rand.Int63()%int64(len(letterBytes))]
+	}
+	return string(b)
 }
