@@ -105,7 +105,6 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	// is the argument to Submit and id is a unique id for the op.
 
 	// your code here
-	rsm.mu.Lock()
 	id := randValue(8)
 	command := Op{
 		Me:  rsm.me,
@@ -115,18 +114,17 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 
 	_, startTerm, isLeader := rsm.rf.Start(command)
 	if !isLeader {
-		rsm.mu.Unlock()
 		return rpc.ErrWrongLeader, nil // i'm dead, try another server.
 	}
 
+	rsm.mu.Lock()
 	rsm.submitCh[id] = make(chan any)
-
 	ch := rsm.submitCh[id]
 	rsm.mu.Unlock()
 
-	ticker := time.NewTicker(10 * time.Millisecond)
+	ticker := time.NewTicker(1 * time.Millisecond)
 	var result any
-
+	var staleResult bool
 waitLoop:
 	for {
 		select {
@@ -135,7 +133,8 @@ waitLoop:
 		case <-ticker.C:
 			curTerm, isLeader := rsm.rf.GetState()
 			if startTerm < curTerm || !isLeader {
-				return rpc.ErrWrongLeader, nil
+				staleResult = true
+				break waitLoop
 			}
 		}
 	}
@@ -144,6 +143,9 @@ waitLoop:
 	delete(rsm.submitCh, id)
 	rsm.mu.Unlock()
 
+	if staleResult {
+		return rpc.ErrWrongLeader, nil
+	}
 	return rpc.OK, result
 }
 

@@ -15,12 +15,14 @@ type Clerk struct {
 	leader  int // last successful leader (index into servers[])
 	// You can add to this struct.
 	mu sync.Mutex
+	id string
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
 	ck := &Clerk{clnt: clnt, servers: servers}
 	// You'll have to add code here.
 	ck.UpdateLeader(0)
+	ck.id = tester.Randstring(8)
 	return ck
 }
 
@@ -103,13 +105,11 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	isFirst := true
 	leader := ck.Leader()
 	for {
-		reply := rpc.GetReply{}
+		reply := rpc.PutReply{}
 
 		ok := ck.clnt.Call(ck.servers[leader], "KVServer.Put", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
-			if !ok {
-				isFirst = false
-			}
+			isFirst = false
 			leader = (leader + 1) % len(ck.servers)
 			continue
 		}
