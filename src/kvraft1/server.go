@@ -75,12 +75,12 @@ func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
 // https://go.dev/tour/methods/15
 func (kv *KVServer) DoOp(req any) any {
 	// Your code here
-	switch req.(type) {
+	switch req := req.(type) {
 	case rpc.GetArgs:
-		args := req.(rpc.GetArgs)
+		args := req
 		return kv.get(args)
 	case rpc.PutArgs:
-		args := req.(rpc.PutArgs)
+		args := req
 		return kv.put(args)
 	default:
 		log.Fatalf("DoOp should execute only GetArgs and PutArgs %T", req)
@@ -107,8 +107,8 @@ func (kv *KVServer) Restore(data []byte) {
 	d := labgob.NewDecoder(r)
 
 	var memo map[string]*ValueElem
-	if d.Decode(&memo) != nil {
-		log.Fatal("Failed to decode memo")
+	if err := d.Decode(&memo); err != nil {
+		log.Fatalf("Failed to decode memo: %v", err)
 	}
 
 	kv.mu.Lock()

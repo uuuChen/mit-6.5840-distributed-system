@@ -1,6 +1,7 @@
 package rsm
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"math/rand"
 
 	"6.5840/kvsrv1/rpc"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	raft "6.5840/raft1"
 	"6.5840/raftapi"
@@ -78,9 +80,9 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
 
-	snapshot := persister.ReadSnapshot()
-	if len(snapshot) > 0 {
-		rsm.sm.Restore(snapshot)
+	snapshotBytes := persister.ReadSnapshot()
+	if len(snapshotBytes) > 0 {
+		rsm.restoreSnapshot(snapshotBytes)
 	}
 
 	go rsm.handleApplyMessages()
@@ -151,7 +153,39 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	}
 }
 
-func (rsm *RSM) maybeDoSnapshot(index int) {
+type SnapshotData struct {
+	LastApplied int
+	State       []byte
+}
+
+func (data *SnapshotData) Encode() []byte {
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	if err := e.Encode(data); err != nil {
+		log.Fatalf("Failed to encode snapshot data: %v", err)
+	}
+	return w.Bytes()
+}
+
+func (data *SnapshotData) Decode(b []byte) {
+	r := bytes.NewBuffer(b)
+	d := labgob.NewDecoder(r)
+	if err := d.Decode(data); err != nil {
+		log.Fatalf("Failed to decode snapshot data: %v", err)
+	}
+}
+
+// must be called in synchronous
+func (rsm *RSM) restoreSnapshot(b []byte) {
+	data := SnapshotData{}
+	data.Decode(b)
+
+	rsm.sm.Restore(data.State)
+	rsm.lastApplied = data.LastApplied
+}
+
+// must be called in synchronous
+func (rsm *RSM) maybeDoSnapshot() {
 	if rsm.maxraftstate == -1 {
 		return
 	}
@@ -161,8 +195,11 @@ func (rsm *RSM) maybeDoSnapshot(index int) {
 		return
 	}
 
-	snapshot := rsm.sm.Snapshot()
-	rsm.rf.Snapshot(index, snapshot)
+	data := SnapshotData{
+		LastApplied: rsm.lastApplied,
+		State:       rsm.sm.Snapshot(),
+	}
+	rsm.rf.Snapshot(rsm.lastApplied, data.Encode())
 }
 
 // must be called in synchronous
@@ -171,7 +208,7 @@ func (rsm *RSM) handleApplyCommand(msg raftapi.ApplyMsg) {
 	result := rsm.sm.DoOp(op.Req)
 	rsm.lastApplied = msg.CommandIndex
 
-	rsm.maybeDoSnapshot(msg.CommandIndex)
+	rsm.maybeDoSnapshot()
 
 	rsm.mu.Lock()
 	ch, ok := rsm.submitCh[op.ID]
@@ -192,7 +229,7 @@ func (rsm *RSM) handleApplySnapshot(msg raftapi.ApplyMsg) {
 		return
 	}
 
-	rsm.sm.Restore(msg.Snapshot)
+	rsm.restoreSnapshot(msg.Snapshot)
 }
 
 func (rsm *RSM) handleApplyMessages() {
