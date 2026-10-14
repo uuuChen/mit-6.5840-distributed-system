@@ -112,41 +112,36 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 		Req: req,
 	}
 
+	ch := make(chan any, 1)
+	rsm.mu.Lock()
+	rsm.submitCh[id] = ch
+	rsm.mu.Unlock()
+	defer func() {
+		rsm.mu.Lock()
+		delete(rsm.submitCh, id)
+		rsm.mu.Unlock()
+	}()
+
 	_, startTerm, isLeader := rsm.rf.Start(command)
 	if !isLeader {
 		return rpc.ErrWrongLeader, nil // i'm dead, try another server.
 	}
 
-	rsm.mu.Lock()
-	rsm.submitCh[id] = make(chan any)
-	ch := rsm.submitCh[id]
-	rsm.mu.Unlock()
-
 	ticker := time.NewTicker(1 * time.Millisecond)
+	defer ticker.Stop()
+
 	var result any
-	var staleResult bool
-waitLoop:
 	for {
 		select {
 		case result = <-ch:
-			break waitLoop
+			return rpc.OK, result
 		case <-ticker.C:
 			curTerm, isLeader := rsm.rf.GetState()
 			if startTerm < curTerm || !isLeader {
-				staleResult = true
-				break waitLoop
+				return rpc.ErrWrongLeader, nil
 			}
 		}
 	}
-
-	rsm.mu.Lock()
-	delete(rsm.submitCh, id)
-	rsm.mu.Unlock()
-
-	if staleResult {
-		return rpc.ErrWrongLeader, nil
-	}
-	return rpc.OK, result
 }
 
 func (rsm *RSM) handleApplyMessages() {
