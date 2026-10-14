@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"log"
 	"sync"
 
 	"6.5840/kvraft1/rsm"
@@ -24,6 +25,48 @@ type ValueElem struct {
 	Version rpc.Tversion
 }
 
+func (kv *KVServer) get(args rpc.GetArgs) rpc.GetReply {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	elem, ok := kv.memo[args.Key]
+	if !ok {
+		return rpc.GetReply{Err: rpc.ErrNoKey}
+	}
+
+	return rpc.GetReply{
+		Value:   elem.Value,
+		Version: elem.Version,
+		Err:     rpc.OK,
+	}
+}
+
+func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
+	// Your code here.
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	var newVersion rpc.Tversion
+	elem, ok := kv.memo[args.Key]
+	if !ok {
+		if args.Version != 0 {
+			return rpc.PutReply{Err: rpc.ErrNoKey}
+		}
+		newVersion = 1
+	} else {
+		if args.Version != elem.Version {
+			return rpc.PutReply{Err: rpc.ErrVersion}
+		}
+		newVersion = args.Version + 1
+	}
+
+	kv.memo[args.Key] = &ValueElem{
+		Value:   args.Value,
+		Version: newVersion,
+	}
+	return rpc.PutReply{Err: rpc.OK}
+}
+
 // To type-cast req to the right type, take a look at Go's type switches or type
 // assertions below:
 //
@@ -31,10 +74,17 @@ type ValueElem struct {
 // https://go.dev/tour/methods/15
 func (kv *KVServer) DoOp(req any) any {
 	// Your code here
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-
-	return nil
+	switch req.(type) {
+	case rpc.GetArgs:
+		args := req.(rpc.GetArgs)
+		return kv.get(args)
+	case rpc.PutArgs:
+		args := req.(rpc.PutArgs)
+		return kv.put(args)
+	default:
+		log.Fatalf("DoOp should execute only GetArgs and PutArgs %T", req)
+		return nil
+	}
 }
 
 func (kv *KVServer) Snapshot() []byte {
@@ -50,10 +100,7 @@ func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a GetReply: rep.(rpc.GetReply)
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-
-	err, rep := kv.rsm.Submit(args)
+	err, rep := kv.rsm.Submit(*args)
 	if err == rpc.ErrWrongLeader {
 		reply.Err = err
 		return
@@ -66,30 +113,13 @@ func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a PutReply: rep.(rpc.PutReply)
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-
-	var newVersion rpc.Tversion
-	elem, ok := kv.memo[args.Key]
-	if !ok {
-		if args.Version != 0 {
-			*reply = rpc.PutReply{Err: rpc.ErrNoKey}
-			return
-		}
-		newVersion = 1
-	} else {
-		if args.Version != elem.Version {
-			*reply = rpc.PutReply{Err: rpc.ErrVersion}
-			return
-		}
-		newVersion = args.Version + 1
+	err, rep := kv.rsm.Submit(*args)
+	if err == rpc.ErrWrongLeader {
+		reply.Err = err
+		return
 	}
 
-	kv.memo[args.Key] = &ValueElem{
-		Value:   args.Value,
-		Version: newVersion,
-	}
-	*reply = rpc.PutReply{Err: rpc.OK}
+	*reply = rep.(rpc.PutReply)
 }
 
 // StartKVServer() and MakeRSM() must return quickly, so they should
@@ -101,7 +131,10 @@ func StartKVServer(servers []*labrpc.ClientEnd, gid tester.Tgid, me int, persist
 	labgob.Register(rpc.PutArgs{})
 	labgob.Register(rpc.GetArgs{})
 
-	kv := &KVServer{me: me}
+	kv := &KVServer{
+		me:   me,
+		memo: make(map[string]*ValueElem),
+	}
 
 	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)
 	// You may need initialization code here.
