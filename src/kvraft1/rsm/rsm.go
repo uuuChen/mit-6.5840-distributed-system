@@ -46,6 +46,7 @@ type RSM struct {
 	debug        bool
 	submitCh     map[string]chan any
 	// Your definitions here.
+	lastApplied int
 }
 
 // servers[] contains the ports of the set of
@@ -71,9 +72,15 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		sm:           sm,
 		debug:        true,
 		submitCh:     make(map[string]chan any),
+		lastApplied:  0,
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
+	}
+
+	snapshot := persister.ReadSnapshot()
+	if len(snapshot) > 0 {
+		rsm.sm.Restore(snapshot)
 	}
 
 	go rsm.handleApplyMessages()
@@ -144,22 +151,59 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	}
 }
 
+func (rsm *RSM) maybeDoSnapshot(index int) {
+	if rsm.maxraftstate == -1 {
+		return
+	}
+
+	rfBytes := rsm.rf.PersistBytes()
+	if rfBytes <= rsm.maxraftstate {
+		return
+	}
+
+	snapshot := rsm.sm.Snapshot()
+	rsm.rf.Snapshot(index, snapshot)
+}
+
+// must be called in synchronous
+func (rsm *RSM) handleApplyCommand(msg raftapi.ApplyMsg) {
+	op := msg.Command.(Op)
+	result := rsm.sm.DoOp(op.Req)
+	rsm.lastApplied = msg.CommandIndex
+
+	rsm.maybeDoSnapshot(msg.CommandIndex)
+
+	rsm.mu.Lock()
+	ch, ok := rsm.submitCh[op.ID]
+	if !ok {
+		rsm.mu.Unlock()
+		return
+	}
+	rsm.mu.Unlock()
+
+	go func() {
+		ch <- result
+	}()
+}
+
+// must be called in synchronous
+func (rsm *RSM) handleApplySnapshot(msg raftapi.ApplyMsg) {
+	if rsm.lastApplied >= msg.SnapshotIndex {
+		return
+	}
+
+	rsm.sm.Restore(msg.Snapshot)
+}
+
 func (rsm *RSM) handleApplyMessages() {
 	for msg := range rsm.applyCh {
-		op := msg.Command.(Op)
-		result := rsm.sm.DoOp(op.Req)
-
-		rsm.mu.Lock()
-		ch, ok := rsm.submitCh[op.ID]
-		if !ok {
-			rsm.mu.Unlock()
-			continue
+		if msg.CommandValid {
+			rsm.handleApplyCommand(msg)
+		} else if msg.SnapshotValid {
+			rsm.handleApplySnapshot(msg)
+		} else {
+			log.Fatalf("invalid apply message: %+v", msg)
 		}
-		rsm.mu.Unlock()
-
-		go func() {
-			ch <- result
-		}()
 	}
 }
 

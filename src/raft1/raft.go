@@ -700,7 +700,7 @@ func (rf *Raft) broadcastReplicateSignal() {
 	}
 }
 
-func (rf *Raft) applyToStateMachineLoop() { // TODO: process pending snapshot
+func (rf *Raft) applyToStateMachineLoop() {
 	for true {
 		rf.mu.Lock()
 		commitIndex := rf.commitIndex

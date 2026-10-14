@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"bytes"
 	"log"
 	"sync"
 
@@ -89,11 +90,30 @@ func (kv *KVServer) DoOp(req any) any {
 
 func (kv *KVServer) Snapshot() []byte {
 	// Your code here
-	return nil
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+
+	kv.mu.Lock()
+	e.Encode(kv.memo)
+	kv.mu.Unlock()
+
+	return w.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
 	// Your code here
+
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var memo map[string]*ValueElem
+	if d.Decode(&memo) != nil {
+		log.Fatal("Failed to decode memo")
+	}
+
+	kv.mu.Lock()
+	kv.memo = memo
+	kv.mu.Unlock()
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
