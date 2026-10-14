@@ -598,21 +598,17 @@ func (rf *Raft) syncLogsToFollower(server int) {
 
 			rf.mu.Lock()
 			if reply.Term > rf.currentTerm {
-				rf.becomeFollower(args.Term)
+				rf.becomeFollower(reply.Term)
 				rf.mu.Unlock()
 				return
-			} else if reply.Term < rf.currentTerm {
+			}
+			if args.Term < rf.currentTerm || firstIndex < rf.logs.firstIndex() {
 				rf.mu.Unlock()
 				return
 			}
 
 			nextIndex = firstIndex + 1
 			prevIndex = firstIndex
-
-			if nextIndex < rf.logs.firstIndex() {
-				rf.mu.Unlock()
-				return
-			}
 		}
 
 		entries := append([]LogEntry{}, rf.logs.startFrom(nextIndex)...)
