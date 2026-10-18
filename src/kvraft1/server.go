@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"bytes"
 	"log"
 	"sync"
 
@@ -74,12 +75,12 @@ func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
 // https://go.dev/tour/methods/15
 func (kv *KVServer) DoOp(req any) any {
 	// Your code here
-	switch req.(type) {
+	switch req := req.(type) {
 	case rpc.GetArgs:
-		args := req.(rpc.GetArgs)
+		args := req
 		return kv.get(args)
 	case rpc.PutArgs:
-		args := req.(rpc.PutArgs)
+		args := req
 		return kv.put(args)
 	default:
 		log.Fatalf("DoOp should execute only GetArgs and PutArgs %T", req)
@@ -89,11 +90,30 @@ func (kv *KVServer) DoOp(req any) any {
 
 func (kv *KVServer) Snapshot() []byte {
 	// Your code here
-	return nil
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+
+	kv.mu.Lock()
+	e.Encode(kv.memo)
+	kv.mu.Unlock()
+
+	return w.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
 	// Your code here
+
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var memo map[string]*ValueElem
+	if err := d.Decode(&memo); err != nil {
+		log.Fatalf("Failed to decode memo: %v", err)
+	}
+
+	kv.mu.Lock()
+	kv.memo = memo
+	kv.mu.Unlock()
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {

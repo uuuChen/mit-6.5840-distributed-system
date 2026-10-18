@@ -326,6 +326,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArg, reply *InstallSnapshot
 		if log.Term == snapTerm {
 			rf.dPrintf("compact snapshot (snapIndex %v)", snapIndex)
 			rf.logs.compact(snapIndex)
+			rf.persist()
 			return
 		}
 	}
@@ -333,6 +334,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArg, reply *InstallSnapshot
 	rf.dPrintf("discard all, (snapTerm %v, snapIndex %v, commitIndex %v, lastIndex %v)",
 		snapTerm, snapIndex, rf.commitIndex, rf.logs.lastIndex())
 	rf.logs.discardAll(snapIndex, snapTerm)
+	rf.persist()
 }
 
 func (rf *Raft) sendInstallSnapshot(server int, args *InstallSnapshotArg, reply *InstallSnapshotReply) bool {
@@ -700,7 +702,7 @@ func (rf *Raft) broadcastReplicateSignal() {
 	}
 }
 
-func (rf *Raft) applyToStateMachineLoop() { // TODO: process pending snapshot
+func (rf *Raft) applyToStateMachineLoop() {
 	for true {
 		rf.mu.Lock()
 		commitIndex := rf.commitIndex
