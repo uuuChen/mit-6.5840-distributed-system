@@ -1,19 +1,21 @@
 package shardgrp
 
 import (
+	"bytes"
+	"log"
+	"sync"
 
 	"6.5840/kvraft1/rsm"
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/shardkv1/shardgrp/shardrpc"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 const (
 	ENVKEY = "65840ENV"
 )
-
 
 type KVServer struct {
 	me  int
@@ -21,30 +23,119 @@ type KVServer struct {
 	gid tester.Tgid
 
 	// Your code here
+	mu   sync.Mutex
+	memo map[string]*ValueElem
 }
 
+type ValueElem struct {
+	Value   string
+	Version rpc.Tversion
+}
+
+func (kv *KVServer) get(args rpc.GetArgs) rpc.GetReply {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	elem, ok := kv.memo[args.Key]
+	if !ok {
+		return rpc.GetReply{Err: rpc.ErrNoKey}
+	}
+
+	return rpc.GetReply{
+		Value:   elem.Value,
+		Version: elem.Version,
+		Err:     rpc.OK,
+	}
+}
+
+func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
+	// Your code here.
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+
+	var newVersion rpc.Tversion
+	elem, ok := kv.memo[args.Key]
+	if !ok {
+		if args.Version != 0 {
+			return rpc.PutReply{Err: rpc.ErrNoKey}
+		}
+		newVersion = 1
+	} else {
+		if args.Version != elem.Version {
+			return rpc.PutReply{Err: rpc.ErrVersion}
+		}
+		newVersion = args.Version + 1
+	}
+
+	kv.memo[args.Key] = &ValueElem{
+		Value:   args.Value,
+		Version: newVersion,
+	}
+	return rpc.PutReply{Err: rpc.OK}
+}
 
 func (kv *KVServer) DoOp(req any) any {
 	// Your code here
-	return nil
+	switch req := req.(type) {
+	case rpc.GetArgs:
+		args := req
+		return kv.get(args)
+	case rpc.PutArgs:
+		args := req
+		return kv.put(args)
+	default:
+		log.Fatalf("DoOp should execute only GetArgs and PutArgs %T", req)
+		return nil
+	}
 }
-
 
 func (kv *KVServer) Snapshot() []byte {
 	// Your code here
-	return nil
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+
+	kv.mu.Lock()
+	e.Encode(kv.memo)
+	kv.mu.Unlock()
+
+	return w.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
 	// Your code here
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+
+	var memo map[string]*ValueElem
+	if err := d.Decode(&memo); err != nil {
+		log.Fatalf("Failed to decode memo: %v", err)
+	}
+
+	kv.mu.Lock()
+	kv.memo = memo
+	kv.mu.Unlock()
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	// Your code here
+	err, rep := kv.rsm.Submit(*args)
+	if err == rpc.ErrWrongLeader {
+		reply.Err = err
+		return
+	}
+
+	*reply = rep.(rpc.GetReply)
 }
 
 func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	// Your code here
+	err, rep := kv.rsm.Submit(*args)
+	if err == rpc.ErrWrongLeader {
+		reply.Err = err
+		return
+	}
+
+	*reply = rep.(rpc.PutReply)
 }
 
 // Freeze the specified shard (i.e., reject future Get/Puts for this
@@ -77,7 +168,11 @@ func StartServerShardGrp(servers []*labrpc.ClientEnd, gid tester.Tgid, me int, p
 	labgob.Register(shardrpc.DeleteShardArgs{})
 	labgob.Register(rsm.Op{})
 
-	kv := &KVServer{gid: gid, me: me}
+	kv := &KVServer{
+		gid:  gid,
+		me:   me,
+		memo: make(map[string]*ValueElem),
+	}
 	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)
 
 	// Your code here

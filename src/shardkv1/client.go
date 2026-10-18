@@ -9,19 +9,24 @@ package shardkv
 //
 
 import (
+	"log"
+	"sync"
+
+	"6.5840/shardkv1/shardcfg"
 	"6.5840/shardkv1/shardgrp"
 
 	"6.5840/kvsrv1/rpc"
-	"6.5840/kvtest1"
+	kvtest "6.5840/kvtest1"
 	"6.5840/shardkv1/shardctrler"
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 type Clerk struct {
 	clnt *tester.Clnt
 	sck  *shardctrler.ShardCtrler
-	rcks   map[tester.Tgid]*shardgrp.Clerk
+	rcks map[tester.Tgid]*shardgrp.Clerk
 	// You will have to modify this struct.
+	mu sync.Mutex
 }
 
 // The tester calls MakeClerk and passes in a shardctrler so that
@@ -37,10 +42,19 @@ func MakeClerk(clnt *tester.Clnt, sck *shardctrler.ShardCtrler) kvtest.IKVClerk 
 }
 
 func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
 	rck, ok := ck.rcks[gid]
 	return rck, ok
 }
 
+func (ck *Clerk) updateClerks(key tester.Tgid, val *shardgrp.Clerk) {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+
+	ck.rcks[key] = val
+}
 
 // Get a key from a shardgrp.  You can use shardcfg.Key2Shard(key) to
 // find the shard responsible for the key and ck.sck.Query() to read
@@ -49,11 +63,34 @@ func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
 // calling shardgrp.MakeClerk(ck.clnt, servers).
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	// You will have to modify this function.
-	return "", 0, ""
+
+	shardID := shardcfg.Key2Shard(key)
+
+	config := ck.sck.Query()
+	gid, servers, ok := config.GidServers(shardID)
+	if !ok {
+		log.Fatalf("no servers for shard: %v", shardID)
+	}
+
+	clerk := shardgrp.MakeClerk(ck.clnt, servers)
+	ck.updateClerks(gid, clerk) // Use Cache?
+
+	return clerk.Get(key)
 }
 
 // Put a key to a shard group.
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
-	return ""
+	shardID := shardcfg.Key2Shard(key)
+
+	config := ck.sck.Query()
+	gid, servers, ok := config.GidServers(shardID)
+	if !ok {
+		log.Fatalf("no servers for shard: %v", shardID)
+	}
+
+	clerk := shardgrp.MakeClerk(ck.clnt, servers)
+	ck.updateClerks(gid, clerk) // Use Cache?
+
+	return clerk.Put(key, value, version)
 }
