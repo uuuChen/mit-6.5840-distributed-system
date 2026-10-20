@@ -90,7 +90,7 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
 	shardID := shardcfg.Key2Shard(key)
 
-	maybeSuccess := false
+	mayHaveSucceeded := false
 	for {
 		config := ck.sck.Query()
 		gid, servers, ok := config.GidServers(shardID)
@@ -101,12 +101,17 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 		clerk := shardgrp.MakeClerk(ck.clnt, servers)
 		ck.updateClerks(gid, clerk)
 
-		err := clerk.PutWithStatus(key, value, version, maybeSuccess)
+		err, uncertain := clerk.PutWithStatus(key, value, version)
+		mayHaveSucceeded = mayHaveSucceeded || uncertain
+
 		if err == rpc.ErrWrongGroup {
-			maybeSuccess = true
 			continue
 		}
 
-		return err // rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrMaybe
+		if err == rpc.ErrVersion && mayHaveSucceeded {
+			return rpc.ErrMaybe
+		}
+
+		return err // rpc.OK || rpc.ErrNoKey || rpc.ErrVersion
 	}
 }

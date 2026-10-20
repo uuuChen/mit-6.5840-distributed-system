@@ -64,16 +64,7 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	}
 }
 
-func (ck *Clerk) PutWithStatus(key string, value string, version rpc.Tversion, maybeSuccess bool) rpc.Err {
-	err := ck.Put(key, value, version)
-	if err == rpc.ErrVersion && maybeSuccess {
-		return rpc.ErrMaybe
-	}
-	return err
-}
-
-// rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrWrongGroup || rpc.ErrMaybe
-func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
+func (ck *Clerk) PutWithStatus(key string, value string, version rpc.Tversion) (rpc.Err, bool) {
 	args := rpc.PutArgs{
 		Key:     key,
 		Value:   value,
@@ -91,21 +82,29 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 			mayHaveSucceeded = true
 			leader = (leader + 1) % len(ck.servers)
 			if leader == firstTryLeader {
-				return rpc.ErrWrongGroup
+				return rpc.ErrWrongGroup, true
 			}
 			continue
 		}
 
 		ck.UpdateLeader(leader)
 
-		if reply.Err == rpc.ErrVersion {
-			if mayHaveSucceeded {
-				return rpc.ErrMaybe
-			}
+		switch reply.Err {
+		case rpc.ErrVersion, rpc.ErrWrongGroup:
+			return reply.Err, mayHaveSucceeded
+		default:
+			return reply.Err, false // rpc.OK || rpc.ErrNoKey
 		}
-
-		return reply.Err // rpc.OK || rpc.ErrNoKey || rpc.ErrWrongGroup
 	}
+}
+
+// rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrWrongGroup || rpc.ErrMaybe
+func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
+	err, mayHaveSucceeded := ck.PutWithStatus(key, value, version)
+	if err == rpc.ErrVersion && mayHaveSucceeded {
+		return rpc.ErrMaybe
+	}
+	return err
 }
 
 // rpc.OK || rpc.ErrWrongGroup
