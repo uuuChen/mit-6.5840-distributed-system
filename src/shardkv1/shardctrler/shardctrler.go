@@ -54,10 +54,7 @@ const (
 func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 	// Your code here
 
-	err := sck.IKVClerk.Put(keyConfig, cfg.String(), rpc.Tversion(0))
-	if err != rpc.OK {
-		log.Fatalf("Failed to put in initConfig: %v", err)
-	}
+	sck.IKVClerk.Put(keyConfig, cfg.String(), rpc.Tversion(0))
 }
 
 // Called by the tester to ask the controller to change the
@@ -86,7 +83,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 		}
 
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
 
 			shardID := shardcfg.Tshid(i)
@@ -108,7 +105,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 			if err != rpc.OK {
 				return
 			}
-		}()
+		}(i)
 	}
 	wg.Wait()
 

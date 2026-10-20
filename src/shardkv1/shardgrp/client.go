@@ -46,18 +46,30 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	}
 
 	leader := ck.Leader()
+	firstTryLeader := leader
 	for {
 		reply := rpc.GetReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.Get", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			leader = (leader + 1) % len(ck.servers)
+			if leader == firstTryLeader {
+				return "", rpc.Tversion(0), rpc.ErrWrongGroup
+			}
 			continue
 		}
 
 		ck.UpdateLeader(leader)
 		return reply.Value, reply.Version, reply.Err
 	}
+}
+
+func (ck *Clerk) PutWithStatus(key string, value string, version rpc.Tversion, maybeSuccess bool) rpc.Err {
+	err := ck.Put(key, value, version)
+	if err == rpc.ErrVersion && maybeSuccess {
+		return rpc.ErrMaybe
+	}
+	return err
 }
 
 // rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrWrongGroup || rpc.ErrMaybe
@@ -68,34 +80,35 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 		Version: version,
 	}
 
-	isFirst := true
+	mayHaveSucceeded := false
 	leader := ck.Leader()
+	firstTryLeader := leader
 	for {
 		reply := rpc.PutReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.Put", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
-			isFirst = false
+			mayHaveSucceeded = true
 			leader = (leader + 1) % len(ck.servers)
+			if leader == firstTryLeader {
+				return rpc.ErrWrongGroup
+			}
 			continue
 		}
 
 		ck.UpdateLeader(leader)
 
-		if reply.Err == rpc.ErrVersion ||
-			reply.Err == rpc.ErrWrongGroup {
-			if isFirst {
-				return reply.Err
-			} else {
+		if reply.Err == rpc.ErrVersion {
+			if mayHaveSucceeded {
 				return rpc.ErrMaybe
 			}
 		}
 
-		return reply.Err // rpc.OK || rpc.ErrNoKey
+		return reply.Err // rpc.OK || rpc.ErrNoKey || rpc.ErrWrongGroup
 	}
 }
 
-// rpc.OK ||  rpc.ErrWrongGroup
+// rpc.OK || rpc.ErrWrongGroup
 func (ck *Clerk) FreezeShard(s shardcfg.Tshid, num shardcfg.Tnum) ([]byte, rpc.Err) {
 	// Your code here
 	args := shardrpc.FreezeShardArgs{
@@ -118,7 +131,7 @@ func (ck *Clerk) FreezeShard(s shardcfg.Tshid, num shardcfg.Tnum) ([]byte, rpc.E
 	}
 }
 
-// rpc.OK ||  rpc.ErrWrongGroup
+// rpc.OK || rpc.ErrWrongGroup
 func (ck *Clerk) InstallShard(s shardcfg.Tshid, state []byte, num shardcfg.Tnum) rpc.Err {
 	// Your code here
 	args := shardrpc.InstallShardArgs{
@@ -142,7 +155,7 @@ func (ck *Clerk) InstallShard(s shardcfg.Tshid, state []byte, num shardcfg.Tnum)
 	}
 }
 
-// rpc.OK ||  rpc.ErrWrongGroup
+// rpc.OK || rpc.ErrWrongGroup
 func (ck *Clerk) DeleteShard(s shardcfg.Tshid, num shardcfg.Tnum) rpc.Err {
 	// Your code here
 	args := shardrpc.DeleteShardArgs{

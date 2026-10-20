@@ -74,7 +74,7 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 		}
 
 		clerk := shardgrp.MakeClerk(ck.clnt, servers)
-		ck.updateClerks(gid, clerk) // TODO: Use Cache?
+		ck.updateClerks(gid, clerk)
 
 		val, version, err := clerk.Get(key)
 		if err == rpc.ErrWrongGroup {
@@ -90,6 +90,7 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
 	shardID := shardcfg.Key2Shard(key)
 
+	maybeSuccess := false
 	for {
 		config := ck.sck.Query()
 		gid, servers, ok := config.GidServers(shardID)
@@ -98,10 +99,11 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 		}
 
 		clerk := shardgrp.MakeClerk(ck.clnt, servers)
-		ck.updateClerks(gid, clerk) // TODO: Use Cache?
+		ck.updateClerks(gid, clerk)
 
-		err := clerk.Put(key, value, version)
+		err := clerk.PutWithStatus(key, value, version, maybeSuccess)
 		if err == rpc.ErrWrongGroup {
+			maybeSuccess = true
 			continue
 		}
 

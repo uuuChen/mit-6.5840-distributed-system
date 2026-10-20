@@ -66,10 +66,16 @@ func (kv *KVServer) getShardState(key string) shardState {
 }
 
 func (kv *KVServer) get(args rpc.GetArgs) rpc.GetReply {
+	kv.dPrintf("get entry")
+
 	kv.mu.Lock()
-	defer kv.mu.Unlock()
+	defer func() {
+		kv.dPrintf("kv.get release lock")
+		kv.mu.Unlock()
+	}()
 
 	state := kv.getShardState(args.Key)
+	kv.dPrintf("kv.get get lock, state: %v", state)
 	if state != shardStateServing {
 		return rpc.GetReply{Err: rpc.ErrWrongGroup}
 	}
@@ -88,10 +94,16 @@ func (kv *KVServer) get(args rpc.GetArgs) rpc.GetReply {
 
 func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
 	// Your code here.
+	kv.dPrintf("put entry")
+
 	kv.mu.Lock()
-	defer kv.mu.Unlock()
+	defer func() {
+		kv.dPrintf("kv.put release lock")
+		kv.mu.Unlock()
+	}()
 
 	state := kv.getShardState(args.Key)
+	kv.dPrintf("kv.put get lock, state: %v", state)
 	if state != shardStateServing {
 		return rpc.PutReply{Err: rpc.ErrWrongGroup}
 	}
@@ -118,10 +130,15 @@ func (kv *KVServer) put(args rpc.PutArgs) rpc.PutReply {
 }
 
 func (kv *KVServer) freezeShard(args shardrpc.FreezeShardArgs) (reply shardrpc.FreezeShardReply) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
+	kv.dPrintf("kv.freezeShard entry")
 
-	kv.dPrintf("entry freeze shard")
+	kv.mu.Lock()
+	defer func() {
+		kv.dPrintf("kv.freezeShard (%v) release lock", args.Shard)
+		kv.mu.Unlock()
+	}()
+
+	kv.dPrintf("kv.freezeShard (%v) get lock", args.Shard)
 
 	info := kv.shardsInfo[args.Shard]
 	reply = shardrpc.FreezeShardReply{
@@ -169,10 +186,15 @@ func (kv *KVServer) freezeShard(args shardrpc.FreezeShardArgs) (reply shardrpc.F
 }
 
 func (kv *KVServer) installShard(args shardrpc.InstallShardArgs) (reply shardrpc.InstallShardReply) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
+	kv.dPrintf("kv.installShard entry")
 
-	kv.dPrintf("entry install shard")
+	kv.mu.Lock()
+	defer func() {
+		kv.dPrintf("kv.installShard (%v) release lock", args.Shard)
+		kv.mu.Unlock()
+	}()
+
+	kv.dPrintf("kv.installShard (%v) get lock", args.Shard)
 
 	reply.Err = rpc.ErrWrongGroup
 
@@ -214,10 +236,15 @@ func (kv *KVServer) installShard(args shardrpc.InstallShardArgs) (reply shardrpc
 }
 
 func (kv *KVServer) deleteShard(args shardrpc.DeleteShardArgs) (reply shardrpc.DeleteShardReply) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
+	kv.dPrintf("kv.deleteShard entry")
 
-	kv.dPrintf("entry delete shard")
+	kv.mu.Lock()
+	defer func() {
+		kv.dPrintf("kv.deleteShard (%v) release lock", args.Shard)
+		kv.mu.Unlock()
+	}()
+
+	kv.dPrintf("kv.deleteShard (%v) get lock", args.Shard)
 
 	reply.Err = rpc.ErrWrongGroup
 
@@ -320,23 +347,29 @@ func (kv *KVServer) Restore(data []byte) {
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	// Your code here
+	kv.dPrintf("Get entry")
+
 	err, rep := kv.rsm.Submit(*args)
 	if err == rpc.ErrWrongLeader {
 		reply.Err = err
 		return
 	}
 
+	kv.dPrintf("Get reply")
 	*reply = rep.(rpc.GetReply)
 }
 
 func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	// Your code here
+	kv.dPrintf("Put entry")
+
 	err, rep := kv.rsm.Submit(*args)
 	if err == rpc.ErrWrongLeader {
 		reply.Err = err
 		return
 	}
 
+	kv.dPrintf("Put reply")
 	*reply = rep.(rpc.PutReply)
 }
 
