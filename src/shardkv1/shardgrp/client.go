@@ -2,10 +2,10 @@ package shardgrp
 
 import (
 	"sync"
-	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/shardkv1/shardcfg"
+	"6.5840/shardkv1/shardgrp/shardrpc"
 	tester "6.5840/tester1"
 )
 
@@ -39,6 +39,7 @@ func (ck *Clerk) UpdateLeader(leader int) {
 	ck.leader = leader
 }
 
+// rpc.OK || rpc.ErrNoKey || rpc.ErrWrongGroup
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	args := rpc.GetArgs{
 		Key: key,
@@ -55,15 +56,11 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 		}
 
 		ck.UpdateLeader(leader)
-
-		if reply.Err == rpc.ErrNoKey || reply.Err == rpc.OK {
-			return reply.Value, reply.Version, reply.Err
-		}
-
-		time.Sleep(10 * time.Millisecond)
+		return reply.Value, reply.Version, reply.Err
 	}
 }
 
+// rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrWrongGroup || rpc.ErrMaybe
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	args := rpc.PutArgs{
 		Key:     key,
@@ -85,29 +82,85 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 
 		ck.UpdateLeader(leader)
 
-		if reply.Err == rpc.ErrVersion {
+		if reply.Err == rpc.ErrVersion ||
+			reply.Err == rpc.ErrWrongGroup {
 			if isFirst {
-				return rpc.ErrVersion
+				return reply.Err
 			} else {
 				return rpc.ErrMaybe
 			}
 		}
 
+		return reply.Err // rpc.OK || rpc.ErrNoKey
+	}
+}
+
+// rpc.OK ||  rpc.ErrWrongGroup
+func (ck *Clerk) FreezeShard(s shardcfg.Tshid, num shardcfg.Tnum) ([]byte, rpc.Err) {
+	// Your code here
+	args := shardrpc.FreezeShardArgs{
+		Shard: s,
+		Num:   num,
+	}
+
+	leader := ck.Leader()
+	for {
+		reply := shardrpc.FreezeShardReply{}
+
+		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.FreezeShard", &args, &reply)
+		if !ok || reply.Err == rpc.ErrWrongLeader {
+			leader = (leader + 1) % len(ck.servers)
+			continue
+		}
+
+		ck.UpdateLeader(leader)
+		return reply.State, reply.Err
+	}
+}
+
+// rpc.OK ||  rpc.ErrWrongGroup
+func (ck *Clerk) InstallShard(s shardcfg.Tshid, state []byte, num shardcfg.Tnum) rpc.Err {
+	// Your code here
+	args := shardrpc.InstallShardArgs{
+		Shard: s,
+		State: state,
+		Num:   num,
+	}
+
+	leader := ck.Leader()
+	for {
+		reply := shardrpc.InstallShardReply{}
+
+		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.InstallShard", &args, &reply)
+		if !ok || reply.Err == rpc.ErrWrongLeader {
+			leader = (leader + 1) % len(ck.servers)
+			continue
+		}
+
+		ck.UpdateLeader(leader)
 		return reply.Err
 	}
 }
 
-func (ck *Clerk) FreezeShard(s shardcfg.Tshid, num shardcfg.Tnum) ([]byte, rpc.Err) {
-	// Your code here
-	return nil, ""
-}
-
-func (ck *Clerk) InstallShard(s shardcfg.Tshid, state []byte, num shardcfg.Tnum) rpc.Err {
-	// Your code here
-	return ""
-}
-
+// rpc.OK ||  rpc.ErrWrongGroup
 func (ck *Clerk) DeleteShard(s shardcfg.Tshid, num shardcfg.Tnum) rpc.Err {
 	// Your code here
-	return ""
+	args := shardrpc.DeleteShardArgs{
+		Shard: s,
+		Num:   num,
+	}
+
+	leader := ck.Leader()
+	for {
+		reply := shardrpc.DeleteShardReply{}
+
+		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.DeleteShard", &args, &reply)
+		if !ok || reply.Err == rpc.ErrWrongLeader {
+			leader = (leader + 1) % len(ck.servers)
+			continue
+		}
+
+		ck.UpdateLeader(leader)
+		return reply.Err
+	}
 }

@@ -6,11 +6,13 @@ package shardctrler
 
 import (
 	"log"
+	"sync"
 
 	kvsrv "6.5840/kvsrv1"
 	"6.5840/kvsrv1/rpc"
 	kvtest "6.5840/kvtest1"
 	"6.5840/shardkv1/shardcfg"
+	"6.5840/shardkv1/shardgrp"
 	tester "6.5840/tester1"
 )
 
@@ -22,6 +24,7 @@ type ShardCtrler struct {
 	killed int32 // set by Kill()
 
 	// Your data here.
+	mu sync.Mutex
 }
 
 // Make a ShardCltler, which stores its state in a kvsrv.
@@ -63,6 +66,76 @@ func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 // controller.
 func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	// Your code here.
+	sck.mu.Lock()
+	defer sck.mu.Unlock()
+
+	oldVal, oldVer, err := sck.IKVClerk.Get(keyConfig)
+	if err != rpc.OK {
+		log.Fatalf("Failed to get: %v", err)
+	}
+
+	old := shardcfg.FromString(oldVal)
+	if old.Num >= new.Num {
+		return
+	}
+
+	wg := sync.WaitGroup{}
+	for i := 0; i < shardcfg.NShards; i++ {
+		if old.Shards[i] == new.Shards[i] {
+			continue
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			shardID := shardcfg.Tshid(i)
+
+			oldClerk := sck.makeClerk(old, shardID)
+			newClerk := sck.makeClerk(new, shardID)
+
+			state, err := oldClerk.FreezeShard(shardID, new.Num)
+			if err != rpc.OK {
+				return
+			}
+
+			err = newClerk.InstallShard(shardID, state, new.Num)
+			if err != rpc.OK {
+				return
+			}
+
+			err = oldClerk.DeleteShard(shardID, new.Num)
+			if err != rpc.OK {
+				return
+			}
+		}()
+	}
+	wg.Wait()
+
+	sck.updateConfig(new, oldVer)
+}
+
+func (sck *ShardCtrler) makeClerk(cfg *shardcfg.ShardConfig, shardID shardcfg.Tshid) *shardgrp.Clerk {
+	_, servers, ok := cfg.GidServers(shardID)
+	if !ok {
+		log.Fatalf("no servers for shard: %v", shardID)
+	}
+
+	return shardgrp.MakeClerk(sck.clnt, servers)
+}
+
+func (sck *ShardCtrler) updateConfig(cfg *shardcfg.ShardConfig, ver rpc.Tversion) {
+	for {
+		err := sck.IKVClerk.Put(keyConfig, cfg.String(), ver)
+		if err != rpc.ErrMaybe {
+			return
+		}
+
+		_, getVer, _ := sck.IKVClerk.Get(keyConfig)
+		if getVer >= ver {
+			return
+		}
+	}
 }
 
 // Return the current configuration

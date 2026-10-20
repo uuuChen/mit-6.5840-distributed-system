@@ -49,11 +49,11 @@ func (ck *Clerk) GetClerk(gid tester.Tgid) (*shardgrp.Clerk, bool) {
 	return rck, ok
 }
 
-func (ck *Clerk) updateClerks(key tester.Tgid, val *shardgrp.Clerk) {
+func (ck *Clerk) updateClerks(gid tester.Tgid, clerk *shardgrp.Clerk) {
 	ck.mu.Lock()
 	defer ck.mu.Unlock()
 
-	ck.rcks[key] = val
+	ck.rcks[gid] = clerk
 }
 
 // Get a key from a shardgrp.  You can use shardcfg.Key2Shard(key) to
@@ -66,16 +66,23 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 
 	shardID := shardcfg.Key2Shard(key)
 
-	config := ck.sck.Query()
-	gid, servers, ok := config.GidServers(shardID)
-	if !ok {
-		log.Fatalf("no servers for shard: %v", shardID)
+	for {
+		config := ck.sck.Query()
+		gid, servers, ok := config.GidServers(shardID)
+		if !ok {
+			log.Fatalf("no servers for shard: %v", shardID)
+		}
+
+		clerk := shardgrp.MakeClerk(ck.clnt, servers)
+		ck.updateClerks(gid, clerk) // TODO: Use Cache?
+
+		val, version, err := clerk.Get(key)
+		if err == rpc.ErrWrongGroup {
+			continue
+		}
+
+		return val, version, err // rpc.OK || rpc.ErrNoKey
 	}
-
-	clerk := shardgrp.MakeClerk(ck.clnt, servers)
-	ck.updateClerks(gid, clerk) // Use Cache?
-
-	return clerk.Get(key)
 }
 
 // Put a key to a shard group.
@@ -83,14 +90,21 @@ func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
 	shardID := shardcfg.Key2Shard(key)
 
-	config := ck.sck.Query()
-	gid, servers, ok := config.GidServers(shardID)
-	if !ok {
-		log.Fatalf("no servers for shard: %v", shardID)
+	for {
+		config := ck.sck.Query()
+		gid, servers, ok := config.GidServers(shardID)
+		if !ok {
+			log.Fatalf("no servers for shard: %v", shardID)
+		}
+
+		clerk := shardgrp.MakeClerk(ck.clnt, servers)
+		ck.updateClerks(gid, clerk) // TODO: Use Cache?
+
+		err := clerk.Put(key, value, version)
+		if err == rpc.ErrWrongGroup {
+			continue
+		}
+
+		return err // rpc.OK || rpc.ErrNoKey || rpc.ErrVersion || rpc.ErrMaybe
 	}
-
-	clerk := shardgrp.MakeClerk(ck.clnt, servers)
-	ck.updateClerks(gid, clerk) // Use Cache?
-
-	return clerk.Put(key, value, version)
 }
