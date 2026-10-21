@@ -40,10 +40,27 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 // controller. In part A, this method doesn't need to do anything. In
 // B and C, this method implements recovery.
 func (sck *ShardCtrler) InitController() {
+	nextVal, nextVer, err := sck.IKVClerk.Get(keyConfigNext)
+	if err == rpc.ErrNoKey {
+		return
+	}
+
+	_, curVer, err := sck.IKVClerk.Get(keyConfigCur)
+	if err == rpc.ErrNoKey {
+		return
+	}
+
+	if nextVer <= curVer {
+		return
+	}
+
+	nextCfg := shardcfg.FromString(nextVal)
+	sck.ChangeConfigTo(nextCfg)
 }
 
 const (
-	keyConfig = "config"
+	keyConfigCur  = "config/current"
+	keyConfigNext = "config/next"
 )
 
 // Called once by the tester to supply the first configuration.  You
@@ -54,7 +71,8 @@ const (
 func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 	// Your code here
 
-	sck.IKVClerk.Put(keyConfig, cfg.String(), rpc.Tversion(0))
+	sck.IKVClerk.Put(keyConfigNext, cfg.String(), rpc.Tversion(0))
+	sck.IKVClerk.Put(keyConfigCur, cfg.String(), rpc.Tversion(0))
 }
 
 // Called by the tester to ask the controller to change the
@@ -66,7 +84,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	sck.mu.Lock()
 	defer sck.mu.Unlock()
 
-	oldVal, oldVer, err := sck.IKVClerk.Get(keyConfig)
+	oldVal, ver, err := sck.IKVClerk.Get(keyConfigCur)
 	if err != rpc.OK {
 		log.Fatalf("Failed to get: %v", err)
 	}
@@ -75,6 +93,8 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	if old.Num >= new.Num {
 		return
 	}
+
+	sck.updateConfig(keyConfigNext, new, ver)
 
 	wg := sync.WaitGroup{}
 	for i := 0; i < shardcfg.NShards; i++ {
@@ -109,7 +129,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	}
 	wg.Wait()
 
-	sck.updateConfig(new, oldVer)
+	sck.updateConfig(keyConfigCur, new, ver)
 }
 
 func (sck *ShardCtrler) makeClerk(cfg *shardcfg.ShardConfig, shardID shardcfg.Tshid) *shardgrp.Clerk {
@@ -121,14 +141,14 @@ func (sck *ShardCtrler) makeClerk(cfg *shardcfg.ShardConfig, shardID shardcfg.Ts
 	return shardgrp.MakeClerk(sck.clnt, servers)
 }
 
-func (sck *ShardCtrler) updateConfig(cfg *shardcfg.ShardConfig, ver rpc.Tversion) {
+func (sck *ShardCtrler) updateConfig(key string, cfg *shardcfg.ShardConfig, ver rpc.Tversion) {
 	for {
-		err := sck.IKVClerk.Put(keyConfig, cfg.String(), ver)
+		err := sck.IKVClerk.Put(key, cfg.String(), ver)
 		if err != rpc.ErrMaybe {
 			return
 		}
 
-		_, getVer, _ := sck.IKVClerk.Get(keyConfig)
+		_, getVer, _ := sck.IKVClerk.Get(key)
 		if getVer >= ver {
 			return
 		}
@@ -139,7 +159,7 @@ func (sck *ShardCtrler) updateConfig(cfg *shardcfg.ShardConfig, ver rpc.Tversion
 func (sck *ShardCtrler) Query() *shardcfg.ShardConfig {
 	// Your code here.
 
-	val, _, err := sck.IKVClerk.Get(keyConfig)
+	val, _, err := sck.IKVClerk.Get(keyConfigCur)
 	if err != rpc.OK {
 		log.Fatalf("Failed to get: %v", err)
 	}
