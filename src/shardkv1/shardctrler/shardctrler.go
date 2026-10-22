@@ -6,6 +6,7 @@ package shardctrler
 
 import (
 	"log"
+	"strings"
 	"sync"
 
 	kvsrv "6.5840/kvsrv1"
@@ -25,6 +26,7 @@ type ShardCtrler struct {
 
 	// Your data here.
 	mu sync.Mutex
+	me string
 }
 
 // Make a ShardCltler, which stores its state in a kvsrv.
@@ -32,6 +34,7 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 	sck := &ShardCtrler{clnt: clnt}
 	srv := tester.ServerName(tester.GRP0, 0)
 	sck.IKVClerk = kvsrv.MakeClerk(clnt, srv)
+	sck.me = kvtest.RandValue(3)
 	// Your code here.
 	return sck
 }
@@ -40,12 +43,12 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 // controller. In part A, this method doesn't need to do anything. In
 // B and C, this method implements recovery.
 func (sck *ShardCtrler) InitController() {
-	nextVal, nextVer, err := sck.IKVClerk.Get(keyConfigNext)
+	nextCfg, nextVer, err := sck.getConfig(keyConfigNext)
 	if err == rpc.ErrNoKey {
 		return
 	}
 
-	_, curVer, err := sck.IKVClerk.Get(keyConfigCur)
+	_, curVer, err := sck.getConfig(keyConfigCur)
 	if err == rpc.ErrNoKey {
 		return
 	}
@@ -54,7 +57,6 @@ func (sck *ShardCtrler) InitController() {
 		return
 	}
 
-	nextCfg := shardcfg.FromString(nextVal)
 	sck.ChangeConfigTo(nextCfg)
 }
 
@@ -71,8 +73,8 @@ const (
 func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 	// Your code here
 
-	sck.IKVClerk.Put(keyConfigNext, cfg.String(), rpc.Tversion(0))
-	sck.IKVClerk.Put(keyConfigCur, cfg.String(), rpc.Tversion(0))
+	sck.updateConfig(keyConfigNext, cfg, rpc.Tversion(0))
+	sck.updateConfig(keyConfigCur, cfg, rpc.Tversion(0))
 }
 
 // Called by the tester to ask the controller to change the
@@ -84,17 +86,18 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	sck.mu.Lock()
 	defer sck.mu.Unlock()
 
-	oldVal, ver, err := sck.IKVClerk.Get(keyConfigCur)
+	old, ver, err := sck.getConfig(keyConfigCur)
 	if err != rpc.OK {
 		log.Fatalf("Failed to get: %v", err)
 	}
 
-	old := shardcfg.FromString(oldVal)
 	if old.Num >= new.Num {
 		return
 	}
 
-	sck.updateConfig(keyConfigNext, new, ver)
+	if !sck.updateConfig(keyConfigNext, new, ver) {
+		return
+	}
 
 	wg := sync.WaitGroup{}
 	for i := 0; i < shardcfg.NShards; i++ {
@@ -129,7 +132,9 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	}
 	wg.Wait()
 
-	sck.updateConfig(keyConfigCur, new, ver)
+	if !sck.updateConfig(keyConfigCur, new, ver) {
+		return
+	}
 }
 
 func (sck *ShardCtrler) makeClerk(cfg *shardcfg.ShardConfig, shardID shardcfg.Tshid) *shardgrp.Clerk {
@@ -141,28 +146,62 @@ func (sck *ShardCtrler) makeClerk(cfg *shardcfg.ShardConfig, shardID shardcfg.Ts
 	return shardgrp.MakeClerk(sck.clnt, servers)
 }
 
-func (sck *ShardCtrler) updateConfig(key string, cfg *shardcfg.ShardConfig, ver rpc.Tversion) {
+func (sck *ShardCtrler) updateConfig(key string, cfg *shardcfg.ShardConfig, ver rpc.Tversion) bool {
+	id := kvtest.RandValue(8)
+	val := id + "-" + cfg.String()
 	for {
-		err := sck.IKVClerk.Put(key, cfg.String(), ver)
-		if err != rpc.ErrMaybe {
-			return
+		err := sck.IKVClerk.Put(key, val, ver)
+		if err == rpc.OK {
+			return true
+		}
+		if err == rpc.ErrNoKey {
+			return false
 		}
 
-		_, getVer, _ := sck.IKVClerk.Get(key)
-		if getVer >= ver {
-			return
+		// rpc.ErrVersion || rpc.ErrMaybe
+
+		_, getID, getVer, getErr := sck.getConfigWithID(key)
+		if getErr == rpc.ErrNoKey {
+			continue
 		}
+
+		if getVer > ver {
+			return getID == id
+		} else if getVer < ver {
+			return false
+		}
+
+		// getVer == ver, we can retry
 	}
+}
+
+func (sck *ShardCtrler) getConfigWithID(key string) (*shardcfg.ShardConfig, string, rpc.Tversion, rpc.Err) {
+	val, ver, err := sck.IKVClerk.Get(key)
+	if err != rpc.OK {
+		return nil, "", rpc.Tversion(0), err
+	}
+
+	id, val, _ := strings.Cut(val, "-") // [id, configBytes]
+	config := shardcfg.FromString(val)
+
+	return config, id, ver, err
+
+}
+
+func (sck *ShardCtrler) getConfig(key string) (*shardcfg.ShardConfig, rpc.Tversion, rpc.Err) {
+	config, _, ver, err := sck.getConfigWithID(key)
+	return config, ver, err
+
 }
 
 // Return the current configuration
 func (sck *ShardCtrler) Query() *shardcfg.ShardConfig {
 	// Your code here.
 
-	val, _, err := sck.IKVClerk.Get(keyConfigCur)
+	config, _, err := sck.getConfig(keyConfigCur)
 	if err != rpc.OK {
 		log.Fatalf("Failed to get: %v", err)
 	}
 
-	return shardcfg.FromString(val)
+	return config
 }
