@@ -6,6 +6,7 @@ package shardctrler
 
 import (
 	"log"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -43,18 +44,12 @@ func MakeShardCtrler(clnt *tester.Clnt) *ShardCtrler {
 // controller. In part A, this method doesn't need to do anything. In
 // B and C, this method implements recovery.
 func (sck *ShardCtrler) InitController() {
-	nextCfg, nextVer, err := sck.getConfig(keyConfigNext)
+	nextCfg, _, err := sck.getConfig(keyConfigNext)
 	if err == rpc.ErrNoKey {
 		return
 	}
-
-	_, curVer, err := sck.getConfig(keyConfigCur)
-	if err == rpc.ErrNoKey {
-		return
-	}
-
-	if nextVer <= curVer {
-		return
+	if err != rpc.OK {
+		log.Fatalf("Failed to get next config: %v", err)
 	}
 
 	sck.ChangeConfigTo(nextCfg)
@@ -77,6 +72,36 @@ func (sck *ShardCtrler) InitConfig(cfg *shardcfg.ShardConfig) {
 	sck.updateConfig(keyConfigCur, cfg, rpc.Tversion(0))
 }
 
+func (sck *ShardCtrler) isSameConfig(cfg1, cfg2 *shardcfg.ShardConfig) bool {
+	same := reflect.DeepEqual(cfg1, cfg2)
+	return same
+}
+
+func (sck *ShardCtrler) moveShard(
+	shardID shardcfg.Tshid,
+	from, to *shardcfg.ShardConfig,
+) rpc.Err {
+	fromClerk := sck.makeClerk(from, shardID)
+	toClerk := sck.makeClerk(to, shardID)
+
+	state, err := fromClerk.FreezeShard(shardID, to.Num)
+	if err != rpc.OK {
+		return err
+	}
+
+	err = toClerk.InstallShard(shardID, state, to.Num)
+	if err != rpc.OK {
+		return err
+	}
+
+	err = fromClerk.DeleteShard(shardID, to.Num)
+	if err != rpc.OK {
+		return err
+	}
+
+	return rpc.OK
+}
+
 // Called by the tester to ask the controller to change the
 // configuration from the current one to new.  While the controller
 // changes the configuration it may be superseded by another
@@ -86,58 +111,58 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	sck.mu.Lock()
 	defer sck.mu.Unlock()
 
-	cur, curVer, err := sck.getConfig(keyConfigCur)
-	if err != rpc.OK {
-		log.Fatalf("Failed to get: %v", err)
-	}
+	done := make([]bool, shardcfg.NShards)
+	for {
+		cur, curVer, err := sck.getConfig(keyConfigCur)
+		if err != rpc.OK {
+			log.Fatalf("Failed to get: %v", err)
+		}
 
-	if cur.Num >= new.Num {
-		return
-	}
+		if cur.Num >= new.Num {
+			return
+		}
 
-	_, nextVer, err := sck.getConfig(keyConfigNext)
-	if err != rpc.OK {
-		log.Fatalf("Failed to get: %v", err)
-	}
+		next, _, err := sck.getConfig(keyConfigNext)
+		if err != rpc.OK {
+			log.Fatalf("Failed to get: %v", err)
+		}
 
-	if !sck.updateConfig(keyConfigNext, new, nextVer) {
-		return
-	}
+		if !sck.isSameConfig(new, next) &&
+			!sck.updateConfig(keyConfigNext, new, curVer) {
+			return
+		}
 
-	wg := sync.WaitGroup{}
-	for i := 0; i < shardcfg.NShards; i++ {
-		if cur.Shards[i] == new.Shards[i] {
+		wg := sync.WaitGroup{}
+		errs := make([]rpc.Err, shardcfg.NShards)
+		for i := range shardcfg.NShards {
+			if cur.Shards[i] == new.Shards[i] || done[i] {
+				continue
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = sck.moveShard(shardcfg.Tshid(i), cur, new)
+				if errs[i] == rpc.OK {
+					done[i] = true
+				}
+
+			}()
+		}
+		wg.Wait()
+
+		hasAnyErr := false
+		for _, err := range errs {
+			if err != "" && err != rpc.OK {
+				hasAnyErr = true
+				break
+			}
+		}
+		if hasAnyErr {
 			continue
 		}
 
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-
-			shardID := shardcfg.Tshid(i)
-
-			oldClerk := sck.makeClerk(cur, shardID)
-			newClerk := sck.makeClerk(new, shardID)
-
-			state, err := oldClerk.FreezeShard(shardID, new.Num)
-			if err != rpc.OK {
-				return
-			}
-
-			err = newClerk.InstallShard(shardID, state, new.Num)
-			if err != rpc.OK {
-				return
-			}
-
-			err = oldClerk.DeleteShard(shardID, new.Num)
-			if err != rpc.OK {
-				return
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	if !sck.updateConfig(keyConfigCur, new, curVer) {
+		sck.updateConfig(keyConfigCur, new, curVer)
 		return
 	}
 }

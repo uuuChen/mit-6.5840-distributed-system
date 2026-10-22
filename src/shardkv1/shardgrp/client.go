@@ -46,14 +46,14 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	}
 
 	leader := ck.Leader()
-	firstTryLeader := leader
+	startServerIndex := leader
 	for {
 		reply := rpc.GetReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.Get", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			leader = (leader + 1) % len(ck.servers)
-			if leader == firstTryLeader {
+			if leader == startServerIndex {
 				return "", rpc.Tversion(0), rpc.ErrWrongGroup
 			}
 			continue
@@ -73,7 +73,7 @@ func (ck *Clerk) PutWithStatus(key string, value string, version rpc.Tversion) (
 
 	mayHaveSucceeded := false
 	leader := ck.Leader()
-	firstTryLeader := leader
+	startServerIndex := leader
 	for {
 		reply := rpc.PutReply{}
 
@@ -81,7 +81,7 @@ func (ck *Clerk) PutWithStatus(key string, value string, version rpc.Tversion) (
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			mayHaveSucceeded = true
 			leader = (leader + 1) % len(ck.servers)
-			if leader == firstTryLeader {
+			if leader == startServerIndex {
 				return rpc.ErrWrongGroup, true
 			}
 			continue
@@ -116,12 +116,16 @@ func (ck *Clerk) FreezeShard(s shardcfg.Tshid, num shardcfg.Tnum) ([]byte, rpc.E
 	}
 
 	leader := ck.Leader()
+	startServerIndex := leader
 	for {
 		reply := shardrpc.FreezeShardReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.FreezeShard", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			leader = (leader + 1) % len(ck.servers)
+			if leader == startServerIndex {
+				return []byte{}, rpc.ErrWrongGroup
+			}
 			continue
 		}
 
@@ -140,12 +144,16 @@ func (ck *Clerk) InstallShard(s shardcfg.Tshid, state []byte, num shardcfg.Tnum)
 	}
 
 	leader := ck.Leader()
+	startServerIndex := leader
 	for {
 		reply := shardrpc.InstallShardReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.InstallShard", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			leader = (leader + 1) % len(ck.servers)
+			if leader == startServerIndex {
+				return rpc.ErrWrongGroup
+			}
 			continue
 		}
 
@@ -163,12 +171,16 @@ func (ck *Clerk) DeleteShard(s shardcfg.Tshid, num shardcfg.Tnum) rpc.Err {
 	}
 
 	leader := ck.Leader()
+	startServerIndex := leader
 	for {
 		reply := shardrpc.DeleteShardReply{}
 
 		ok := ck.Clnt.Call(ck.servers[leader], "KVServer.DeleteShard", &args, &reply)
 		if !ok || reply.Err == rpc.ErrWrongLeader {
 			leader = (leader + 1) % len(ck.servers)
+			if leader == startServerIndex {
+				return rpc.ErrWrongGroup
+			}
 			continue
 		}
 
