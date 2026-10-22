@@ -86,22 +86,27 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	sck.mu.Lock()
 	defer sck.mu.Unlock()
 
-	old, ver, err := sck.getConfig(keyConfigCur)
+	cur, curVer, err := sck.getConfig(keyConfigCur)
 	if err != rpc.OK {
 		log.Fatalf("Failed to get: %v", err)
 	}
 
-	if old.Num >= new.Num {
+	if cur.Num >= new.Num {
 		return
 	}
 
-	if !sck.updateConfig(keyConfigNext, new, ver) {
+	_, nextVer, err := sck.getConfig(keyConfigNext)
+	if err != rpc.OK {
+		log.Fatalf("Failed to get: %v", err)
+	}
+
+	if !sck.updateConfig(keyConfigNext, new, nextVer) {
 		return
 	}
 
 	wg := sync.WaitGroup{}
 	for i := 0; i < shardcfg.NShards; i++ {
-		if old.Shards[i] == new.Shards[i] {
+		if cur.Shards[i] == new.Shards[i] {
 			continue
 		}
 
@@ -111,7 +116,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 
 			shardID := shardcfg.Tshid(i)
 
-			oldClerk := sck.makeClerk(old, shardID)
+			oldClerk := sck.makeClerk(cur, shardID)
 			newClerk := sck.makeClerk(new, shardID)
 
 			state, err := oldClerk.FreezeShard(shardID, new.Num)
@@ -132,7 +137,7 @@ func (sck *ShardCtrler) ChangeConfigTo(new *shardcfg.ShardConfig) {
 	}
 	wg.Wait()
 
-	if !sck.updateConfig(keyConfigCur, new, ver) {
+	if !sck.updateConfig(keyConfigCur, new, curVer) {
 		return
 	}
 }
