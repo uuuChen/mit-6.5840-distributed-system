@@ -523,7 +523,8 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArg, reply *AppendEntriesReply)
 	}
 
 	// update commit index
-	rf.maybeUpdateCommitIndex(args.LeaderCommit, rf.logs.lastIndex())
+	lastMatchedIndex := args.PrevLogIndex + len(args.Entries)
+	rf.maybeUpdateCommitIndex(args.LeaderCommit, lastMatchedIndex)
 
 	*reply = replySuccess()
 }
@@ -534,7 +535,7 @@ func (rf *Raft) maybeUpdateCommitIndex(leaderCommitIndex int, lastSameIndex int)
 		return
 	}
 
-	rf.commitIndex = min(leaderCommitIndex, lastSameIndex)
+	rf.commitIndex = max(rf.commitIndex, min(leaderCommitIndex, lastSameIndex))
 }
 
 // must be called with rf.mu held.

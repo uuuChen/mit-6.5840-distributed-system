@@ -159,6 +159,11 @@ func (kv *KVServer) freezeShard(args shardrpc.FreezeShardArgs) (reply shardrpc.F
 		if info.Num < args.Num {
 			return
 		}
+	case shardStateNotServing:
+		if info.Num == args.Num {
+			reply.Err = rpc.OK
+			return
+		}
 	default:
 		return
 	}
